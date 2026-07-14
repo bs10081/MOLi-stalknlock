@@ -6,6 +6,7 @@ rate-limited (rate_limiter.py); read-only tools are not.
 
 Run (from repo root):  python -m mcp_server.server
 """
+import json
 import logging
 import secrets
 
@@ -23,7 +24,19 @@ from mcp_server.rate_limiter import rate_limiter
 
 log = logging.getLogger(__name__)
 
-mcp = FastMCP("hermes-moli-door", stateless_http=True, json_response=True)
+MCP_INSTRUCTIONS = """MOLi Door controls a physical access-control system.
+For every request to read or change door state, actually call the matching tool.
+Never claim that a query or change succeeded without a successful tool result.
+After changing door settings, require door_set_mode.verified=true before reporting
+completion; otherwise clearly report the failed checks or backend error.
+"""
+
+mcp = FastMCP(
+    "hermes-moli-door",
+    instructions=MCP_INSTRUCTIONS,
+    stateless_http=True,
+    json_response=True,
+)
 
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True,
@@ -118,7 +131,7 @@ async def door_unlock() -> dict:
 @mcp.tool(annotations=WRITE)
 async def door_set_mode(
     access_mode: str,
-    weekday_mode_overrides: str | None = None,
+    weekday_mode_overrides: dict[str, str | None] | None = None,
     daily_lock_time: str | None = None,
     first_unlock_time: str | None = None,
     apply_timing: str = "immediate",
@@ -127,21 +140,60 @@ async def door_set_mode(
 
     access_mode: 'normal'(一般計時開門) | 'always_locked'(永遠上鎖) |
       'first_scan_hold'(首刷常開、時段外拒絕) | 'first_scan_flex'(首刷常開、時段外計時開門)
-    weekday_mode_overrides: JSON 物件字串，鍵為 mon..sun，值為模式或 null（沿用預設）
+    weekday_mode_overrides: JSON 物件，鍵為 mon..sun，值為模式或 null（沿用預設）。
+      若要星期一至日全部沿用 access_mode，請將七天都設為 null。
     daily_lock_time / first_unlock_time: 'HH:MM'，共用時段（first 必須早於 daily）
     apply_timing: 'immediate'(立即生效) | 'next_cycle'(今日上鎖後生效，限常開模式間切換)
+    必須以回傳的 verified=true 作為設定完成依據；否則不得宣稱完成。
     """
     if _rate_limited("door_settings", config.RATE_LIMIT_SETTINGS_PER_MINUTE):
         return {"error": "rate_limited",
                 "detail": f"模式變更每分鐘上限 {config.RATE_LIMIT_SETTINGS_PER_MINUTE} 次"}
     data: dict[str, str] = {"access_mode": access_mode, "apply_timing": apply_timing}
     if weekday_mode_overrides is not None:
-        data["weekday_mode_overrides"] = weekday_mode_overrides
+        data["weekday_mode_overrides"] = json.dumps(
+            weekday_mode_overrides,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     if daily_lock_time is not None:
         data["daily_lock_time"] = daily_lock_time
     if first_unlock_time is not None:
         data["first_unlock_time"] = first_unlock_time
-    return await _safe(backend.put("/admin/door/settings", data=data))
+    result = await _safe(backend.put("/admin/door/settings", data=data))
+    if "error" in result:
+        return {**result, "verified": False}
+
+    status = await _safe(backend.get("/admin/door/status"))
+    if "error" in status:
+        return {
+            **result,
+            "verified": False,
+            "verification_error": status,
+        }
+
+    checks = {
+        "default_access_mode": status.get("default_access_mode") == access_mode,
+    }
+    if weekday_mode_overrides is not None:
+        actual_overrides = status.get("weekday_mode_overrides") or {}
+        checks["weekday_mode_overrides"] = all(
+            actual_overrides.get(day) == mode
+            for day, mode in weekday_mode_overrides.items()
+        )
+    if daily_lock_time is not None:
+        checks["daily_lock_time"] = status.get("schedule_lock_time") == daily_lock_time
+    if first_unlock_time is not None:
+        checks["first_unlock_time"] = (
+            status.get("schedule_first_unlock_time") == first_unlock_time
+        )
+
+    return {
+        **result,
+        "status": status,
+        "verified": all(checks.values()),
+        "verification_checks": checks,
+    }
 
 
 @mcp.tool(annotations=WRITE)
