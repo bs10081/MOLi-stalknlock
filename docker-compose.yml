@@ -8,6 +8,12 @@ services:
     cap_add:
       - SYS_RAWIO  # GPIO 存取
 
+    # Docker masks /sys/firmware by default. RPi.GPIO reads the device tree
+    # there to identify the board; unmask system paths without granting the
+    # container the much broader `privileged: true` permission.
+    security_opt:
+      - systempaths=unconfined
+
     # Device mappings
     devices:
       - /dev/gpiomem:/dev/gpiomem  # GPIO access
