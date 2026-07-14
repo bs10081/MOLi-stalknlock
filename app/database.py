@@ -123,6 +123,10 @@ class Admin(Base):
     username = Column(String(50), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     name = Column(String(50), nullable=False)
+    # 'human' = 後台真人管理員；'service' = 程式化服務帳號（如 Hermes MCP）
+    account_type = Column(String(20), nullable=False, default="human")
+    # 停用後該帳號的所有 token 立即失效（_resolve_admin 每次請求都會檢查）
+    is_enabled = Column(Boolean, nullable=False, default=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
 
 def get_db():
@@ -149,6 +153,21 @@ def _ensure_runtime_columns():
                 connection.execute(
                     text("ALTER TABLE registration_sessions ADD COLUMN last_status VARCHAR(50)")
                 )
+
+    if "admins" in table_names:
+        column_names = {column["name"] for column in inspector.get_columns("admins")}
+        if "account_type" not in column_names:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE admins ADD COLUMN account_type VARCHAR(20) NOT NULL DEFAULT 'human'"
+                )
+            column_names.add("account_type")
+        if "is_enabled" not in column_names:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE admins ADD COLUMN is_enabled BOOLEAN NOT NULL DEFAULT 1"
+                )
+            column_names.add("is_enabled")
 
     if "door_control_settings" in table_names:
         column_names = {column["name"] for column in inspector.get_columns("door_control_settings")}

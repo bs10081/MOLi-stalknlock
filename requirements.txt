@@ -12,6 +12,12 @@ python-multipart==0.0.6
 # HTTP requests (for Telegram)
 requests==2.31.0
 
+# Async HTTP client (used by the test suite's TestClient and MCP backend tests).
+# NOTE: the Hermes MCP server runs as a SEPARATE process with its own deps —
+# see mcp_server/requirements.txt (mcp + httpx + uvicorn). It is intentionally
+# not added here because `mcp` needs a newer Starlette than FastAPI 0.109 allows.
+httpx==0.27.0
+
 # Environment variables
 python-dotenv==1.0.0
 

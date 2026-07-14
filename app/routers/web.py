@@ -3,7 +3,9 @@ import os
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Request, Form, Depends, HTTPException, Cookie, Response, BackgroundTasks
+from datetime import timedelta
+
+from fastapi import APIRouter, Request, Form, Depends, HTTPException, Response, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
@@ -21,7 +23,13 @@ from app.services.registration import (
 )
 from app.services.telegram import send_telegram
 from app.services.auth import verify_password, create_access_token
-from app.config import COOKIE_SECURE, RATE_LIMIT_PER_MINUTE, RATE_LIMIT_ENABLED
+from app.config import (
+    COOKIE_SECURE,
+    RATE_LIMIT_PER_MINUTE,
+    RATE_LIMIT_ENABLED,
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    SERVICE_TOKEN_EXPIRE_MINUTES,
+)
 from app.timezone import utcnow
 
 log = logging.getLogger(__name__)
@@ -38,10 +46,11 @@ def spa_available() -> bool:
     return os.path.exists("frontend/dist/index.html")
 
 @router.get("/", response_class=HTMLResponse)
-async def home(request: Request, admin_token: Optional[str] = Cookie(None)):
+async def home(
+    request: Request,
+    current_admin: Optional[dict] = Depends(get_optional_admin),
+):
     """Redirect to the SPA when available, otherwise fall back to the legacy login page."""
-    current_admin = get_optional_admin(admin_token)
-
     if spa_available():
         target = "/admin/dashboard" if current_admin else "/admin/"
         return RedirectResponse(url=target, status_code=307)
@@ -50,10 +59,11 @@ async def home(request: Request, admin_token: Optional[str] = Cookie(None)):
 
 
 @router.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, admin_token: Optional[str] = Cookie(None)):
+async def login_page(
+    request: Request,
+    current_admin: Optional[dict] = Depends(get_optional_admin),
+):
     """Serve or redirect to the login page for browsers hitting GET /login."""
-    current_admin = get_optional_admin(admin_token)
-
     if spa_available():
         target = "/admin/dashboard" if current_admin else "/admin/login"
         return RedirectResponse(url=target, status_code=307)
@@ -101,6 +111,50 @@ async def login(
 
     return response
 
+@router.post("/auth/token")
+@limiter.limit(f"{RATE_LIMIT_PER_MINUTE}/minute") if RATE_LIMIT_ENABLED else lambda f: f
+async def issue_token(
+    request: Request,  # slowapi 需要
+    username: str = Form(...),
+    password: str = Form(...),
+    db: Session = Depends(get_db)
+):
+    """以帳密換取 Bearer JWT（供 Hermes MCP / API 自動化使用）。
+
+    與 /login 不同：回傳 JSON token 而非設定 Cookie。服務帳號取得的 token 效期較短
+    （SERVICE_TOKEN_EXPIRE_MINUTES），MCP 端會在過期前自動重新換發。
+    """
+    admin = db.query(Admin).filter(Admin.username == username).first()
+
+    if not admin or not verify_password(password, admin.password_hash):
+        log.warning(f"⚠️ Failed token request for username: {username}")
+        raise HTTPException(status_code=401, detail="帳號或密碼錯誤")
+
+    if not admin.is_enabled:
+        log.warning(f"⚠️ Token requested for disabled account: {username}")
+        raise HTTPException(status_code=403, detail="帳號已停用")
+
+    is_service = admin.account_type == "service"
+    expires_minutes = SERVICE_TOKEN_EXPIRE_MINUTES if is_service else ACCESS_TOKEN_EXPIRE_MINUTES
+    token = create_access_token(
+        data={
+            "sub": admin.username,
+            "id": admin.id,
+            "name": admin.name,
+            "type": admin.account_type,
+        },
+        expires_delta=timedelta(minutes=expires_minutes),
+    )
+
+    log.info(f"🔑 Bearer token issued: {admin.username} (type={admin.account_type})")
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": expires_minutes * 60,
+    }
+
+
 @router.post("/logout")
 async def logout(response: Response):
     """登出"""
@@ -114,9 +168,9 @@ async def logout(response: Response):
     return response
 
 @router.get("/me")
-async def get_current_user(admin_token: Optional[str] = Cookie(None)):
+async def get_current_user(current_admin: dict = Depends(get_current_admin)):
     """檢查當前登入狀態"""
-    return get_current_admin(admin_token)
+    return current_admin
 
 @router.post("/register")
 async def register_post(
@@ -126,13 +180,10 @@ async def register_post(
     email: Optional[str] = Form(None),
     telegram_id: Optional[str] = Form(None),
     nickname: Optional[str] = Form(None),
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """Handle registration form submission (支援副卡綁定、email、telegram_id、卡片別名)"""
-    # 驗證管理員身份
-    current_admin = get_current_admin(admin_token)
-
     student_id = student_id.strip()
     name = name.strip()
     if email:
@@ -223,13 +274,10 @@ async def register_post(
 @router.get("/check_status/{student_id}")
 async def check_status(
     student_id: str,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """檢查卡片綁定狀態（僅管理員）"""
-    # 強制驗證管理員身份
-    current_admin = get_current_admin(admin_token)
-
     user = db.query(User).filter(User.student_id == student_id).first()
     if not user:
         return {"bound": False, "card_count": 0, "binding_in_progress": False}

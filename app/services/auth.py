@@ -1,8 +1,9 @@
 import bcrypt
 from jose import JWTError, jwt
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Optional
 from app.config import JWT_SECRET_KEY, JWT_ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES
+from app.timezone import utcnow
 
 # JWT 配置（從 config.py 讀取）
 SECRET_KEY = JWT_SECRET_KEY
@@ -17,14 +18,19 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return False
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    """創建 JWT token"""
+    """創建 JWT token
+
+    使用 app.timezone.utcnow()（非已棄用的 datetime.utcnow()）並寫入 iat，
+    讓 token 具備發行時間，未來可據此實作 token 失效政策。
+    """
     to_encode = data.copy()
+    issued_at = utcnow()
     if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+        expire = issued_at + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    
-    to_encode.update({"exp": expire})
+        expire = issued_at + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+
+    to_encode.update({"exp": expire, "iat": issued_at})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 

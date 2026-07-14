@@ -1,0 +1,29 @@
+# Hermes MCP server — built as a SEPARATE image from the main app.
+# Rationale: the `mcp` SDK requires a newer Starlette than the backend's pinned
+# FastAPI 0.109 allows, so the two cannot share a Python environment.
+#
+# Build (ARM64 for the Raspberry Pi):
+#   docker buildx build --platform linux/arm64 -f Dockerfile.mcp \
+#       -t bs10081/moli-door-mcp:dev --push .
+FROM python:3.11-slim AS runtime
+
+WORKDIR /app
+
+# iproute2 provides `ip`, used by config.detect_tailscale_ip() to find the
+# tailscale0 address so the server binds ONLY to the Tailscale interface.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY mcp_server/requirements.txt ./mcp_server/requirements.txt
+RUN pip install --no-cache-dir -r mcp_server/requirements.txt
+
+COPY mcp_server/ ./mcp_server/
+
+ENV PYTHONUNBUFFERED=1 \
+    MCP_PORT=8002 \
+    BACKEND_BASE_URL=http://127.0.0.1:8000
+
+EXPOSE 8002
+
+CMD ["python", "-m", "mcp_server.server"]
