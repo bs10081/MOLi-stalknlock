@@ -19,10 +19,24 @@ os.environ["DATABASE_URL"] = f"sqlite:///{_DB_PATH}"
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
 
-from app.database import init_db, SessionLocal, Admin  # noqa: E402
+import app.database as database  # noqa: E402
+import app.routers.dependencies as dependencies  # noqa: E402
+from app.database import init_db, Admin  # noqa: E402
 from app.services.auth import hash_password  # noqa: E402
 from app.routers import web  # noqa: E402
+
+# app.database's engine/SessionLocal bind to whatever DATABASE_URL was set at
+# FIRST import, which may not be this module's temp DB if another test module
+# imported app.database earlier. Rebind module globals explicitly for isolation
+# (including the by-value import in dependencies.py, used by _resolve_admin).
+_test_engine = create_engine(f"sqlite:///{_DB_PATH}", connect_args={"check_same_thread": False})
+_test_session_factory = sessionmaker(autocommit=False, autoflush=False, bind=_test_engine)
+database.engine = _test_engine
+SessionLocal = database.SessionLocal = _test_session_factory
+dependencies.SessionLocal = _test_session_factory
 
 SERVICE_USERNAME = "hermes"
 SERVICE_PASSWORD = "service-account-secret"

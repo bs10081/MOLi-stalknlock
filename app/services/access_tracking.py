@@ -1,0 +1,118 @@
+"""單讀卡機下的進出方向推斷與代開標記。
+
+硬體只有一台讀卡機，無法物理判定方向。這裡以「同一使用者刷卡方向交替」
+做最佳努力推斷：上次為進入→本次推為離開；無歷史或上次為離開→推為進入。
+兩種訊號會標記方向可信度問題：
+- escort_suspected：其他使用者在門開窗（window）內接連刷卡 → 可能是代開/同行通行。
+- state_conflict：交替假設被打破（本人 window 內連刷）或推論占用人數為 0 時卻出現
+  離開（代表有人沒刷卡就進去了，即被代開放行）。
+所有函式接受注入 now（naive UTC，對應 SQLite 儲存），便於測試。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Optional
+
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.database import AccessLog
+from app.timezone import utcnow
+
+DIRECTION_ENTRY = "entry"
+DIRECTION_EXIT = "exit"
+
+FLAG_ESCORT_SUSPECTED = "escort_suspected"
+FLAG_STATE_CONFLICT = "state_conflict"
+
+DIRECTION_LABELS = {DIRECTION_ENTRY: "進入", DIRECTION_EXIT: "離開"}
+FLAG_LABELS = {FLAG_ESCORT_SUSPECTED: "疑似代開", FLAG_STATE_CONFLICT: "狀態衝突"}
+
+
+@dataclass(frozen=True)
+class PreviousScan:
+    direction: str
+    timestamp: datetime
+
+
+@dataclass(frozen=True)
+class DirectionDecision:
+    direction: str
+    flags: tuple[str, ...]
+
+    @property
+    def flags_csv(self) -> Optional[str]:
+        return ",".join(self.flags) if self.flags else None
+
+
+def decide_direction(
+    previous_own: Optional[PreviousScan],
+    previous_other: Optional[PreviousScan],
+    inferred_occupancy: int,
+    window_seconds: int,
+    now: Optional[datetime] = None,
+) -> DirectionDecision:
+    """依交替假設推斷方向，並標記兩類可信度訊號（純函數）。"""
+    now = now or utcnow()
+    direction = (
+        DIRECTION_EXIT
+        if previous_own is not None and previous_own.direction == DIRECTION_ENTRY
+        else DIRECTION_ENTRY
+    )
+
+    flags: list[str] = []
+    window = timedelta(seconds=window_seconds)
+
+    if previous_own is not None and now - previous_own.timestamp <= window:
+        # 同一人在門開窗內再次刷卡 → 前一次或本次並非實際通行（例如只是開門讓外面的人）
+        flags.append(FLAG_STATE_CONFLICT)
+    elif direction == DIRECTION_EXIT and inferred_occupancy <= 0:
+        # 系統認為室內沒人卻有人要離開 → 之前有人沒刷卡進去（被代開放行）
+        flags.append(FLAG_STATE_CONFLICT)
+
+    if previous_other is not None and now - previous_other.timestamp <= window:
+        # 其他人的刷卡仍在門開窗內 → 這次可能是代開或共享同一次開門
+        flags.append(FLAG_ESCORT_SUSPECTED)
+
+    return DirectionDecision(direction=direction, flags=tuple(flags))
+
+
+def get_previous_scans(
+    db: Session,
+    user_id: str,
+    now: datetime,
+    window_seconds: int,
+) -> tuple[Optional[PreviousScan], Optional[PreviousScan]]:
+    """取得本人最後一次有方向的刷卡，與 window 內其他使用者的最後一次。"""
+    own = (
+        db.query(AccessLog.direction, AccessLog.timestamp)
+        .filter(AccessLog.user_id == user_id, AccessLog.direction.isnot(None))
+        .order_by(AccessLog.timestamp.desc(), AccessLog.id.desc())
+        .first()
+    )
+    other = (
+        db.query(AccessLog.direction, AccessLog.timestamp)
+        .filter(
+            AccessLog.user_id != user_id,
+            AccessLog.direction.isnot(None),
+            AccessLog.timestamp >= now - timedelta(seconds=window_seconds),
+        )
+        .order_by(AccessLog.timestamp.desc(), AccessLog.id.desc())
+        .first()
+    )
+    own_scan = PreviousScan(direction=own[0], timestamp=own[1]) if own else None
+    other_scan = PreviousScan(direction=other[0], timestamp=other[1]) if other else None
+    return own_scan, other_scan
+
+
+def count_inferred_occupancy(db: Session) -> int:
+    """由有方向紀錄推論目前在室內人數（最佳努力，下限 0）。"""
+    entry_count = (
+        db.query(func.count(AccessLog.id)).filter(AccessLog.direction == DIRECTION_ENTRY).scalar() or 0
+    )
+    exit_count = (
+        db.query(func.count(AccessLog.id)).filter(AccessLog.direction == DIRECTION_EXIT).scalar() or 0
+    )
+    return max(0, entry_count - exit_count)

@@ -19,9 +19,19 @@ from app.routers.dependencies import get_current_admin
 
 from app.database import init_db, get_db, SessionLocal, User, Card, AccessLog, DoorEvent
 from app.versioning import get_app_version, get_build_info
+from app.timezone import utcnow
+from app.config import ACCESS_TRACKING_WINDOW_SECONDS
 
 from app.services.rfid_reader import rfid_reader
 from app.services.gpio_control import open_lock, deny_access
+from app.services.access_tracking import (
+    DIRECTION_ENTRY,
+    DIRECTION_LABELS,
+    FLAG_LABELS,
+    count_inferred_occupancy,
+    decide_direction,
+    get_previous_scans,
+)
 from app.services.door_mode import (
     ACCESS_DECISION_ACTIVATE_HOLD,
     ACCESS_DECISION_DENY,
@@ -201,6 +211,16 @@ async def handle_normal_mode(card_uid: str, db: Session, card: Optional[Card] = 
     else:
         asyncio.create_task(asyncio.to_thread(open_lock))
 
+    own_scan, other_scan = get_previous_scans(db, user_id, utcnow(), ACCESS_TRACKING_WINDOW_SECONDS)
+    direction_decision = decide_direction(
+        own_scan,
+        other_scan,
+        count_inferred_occupancy(db),
+        ACCESS_TRACKING_WINDOW_SECONDS,
+    )
+    flags_suffix = f" (flags: {','.join(direction_decision.flags)})" if direction_decision.flags else ""
+    log.info(f"🧭 Inferred direction: {direction_decision.direction}{flags_suffix}")
+
     async def background_tasks():
         with SessionLocal() as background_db:
             try:
@@ -208,14 +228,22 @@ async def handle_normal_mode(card_uid: str, db: Session, card: Optional[Card] = 
                     user_id=user_id,
                     card_id=card_id,
                     rfid_uid=card_uid,
-                    action="entry"
+                    action="entry",
+                    direction=direction_decision.direction,
+                    direction_flags=direction_decision.flags_csv,
                 ))
                 background_db.commit()
             except Exception as exc:
                 background_db.rollback()
                 log.error(f"Failed to log access: {exc}")
 
-        message = f"歡迎！{user_name} ({student_id}) 通過門禁{card_info}{access_note}"
+        greeting = "歡迎！" if direction_decision.direction == DIRECTION_ENTRY else ""
+        direction_label = DIRECTION_LABELS[direction_decision.direction]
+        flag_note = ""
+        if direction_decision.flags:
+            flag_labels = "、".join(FLAG_LABELS.get(flag, flag) for flag in direction_decision.flags)
+            flag_note = f"（方向判定注意：{flag_labels}）"
+        message = f"{greeting}{user_name} ({student_id}) {direction_label}{card_info}{access_note}{flag_note}"
         await asyncio.to_thread(send_telegram, message)
 
     asyncio.create_task(background_tasks())

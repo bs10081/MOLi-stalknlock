@@ -27,6 +27,9 @@ LOCK_DURATION = int(os.getenv("LOCK_DURATION", "3"))
 # Registration
 REGISTER_TIMEOUT = int(os.getenv("REGISTER_TIMEOUT", "90"))
 
+# 進出方向推斷（單讀卡機交替狀態推斷）：判定「連刷/代開」訊號的時間窗（秒）
+ACCESS_TRACKING_WINDOW_SECONDS = int(os.getenv("ACCESS_TRACKING_WINDOW_SECONDS", "15"))
+
 # Cookies
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 

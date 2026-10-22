@@ -1,171 +1,129 @@
-# AGENTS.md
+# Repository Guidelines
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+MOLi-stalknlock — RFID 門禁系統（FastAPI + SQLAlchemy/SQLite 後端、React 19 SPA 管理後台、獨立 Hermes MCP server），部署於 Raspberry Pi 作為 `linux/arm64` Docker image。
 
-## 專案概覽
+## Project Overview
 
-MOLi-stalknlock 是 MOLi 實驗室的 RFID 門禁系統，部署於樹莓派上。
-- **後端**: FastAPI + SQLAlchemy (SQLite)
-- **前端**: React 19 + TypeScript + Vite
-- **硬體**: USB RFID 讀卡機 + GPIO 繼電器控制
+- 功能：RFID 刷卡開門、一人多卡、門禁模式與每週排程、Telegram 通知、JWT 認證與速率限制。
+- 三個獨立 deliverable：`app/`（門禁後端, port 8000）、`frontend/`（SPA, 被後端 served 而非独立 host）、`mcp_server/`（FastMCP Streamable HTTP, port 8002, 只 proxy 後端 REST）。
+- 兩 Docker image：`bs10081/moli-door`（`Dockerfile`）與 `bs10081/moli-door-mcp`（`Dockerfile.mcp`）；依賴兩 set 不相相容，NEVER 合併。
+- 發版機制：`VERSION` 文件是 single source of truth；`scripts/check_version.py` 拒絕 mismatch。
 
-## 開發指令
+## Architecture & Data Flow
 
-### 後端開發
+硬體 → 決策 → 副作用，全部在 `app/`：
+
+1. `app/services/rfid_reader.py`（evdev scan loop, `SCANCODE_MAP` → digits）→ callback `app/main.py:handle_rfid_scan`。
+2. `handle_rfid_scan` 檢查 active `RegistrationSession`（`app/services/registration.py`）→ 分支 `handle_register_mode`（二次刷卡綁定）或 `handle_normal_mode`（正常通行）。
+3. 決策純 function：`app/services/door_mode.py` — `resolve_effective_access_mode`（default mode + `weekday_mode_overrides`）與 `evaluate_schedule`（`SCHEDULE_PHASE_*`）→ `get_card_access_decision`（`ACCESS_DECISION_*`）。
+4. 副作用：`app/services/gpio_control.py`（relay: `open_lock`/`hold_unlock`/`force_lock`）+ `app/services/telegram.py` + 記錄 `access_logs`/`door_events`；`access_logs.direction` 由 `access_tracking.decide_direction`（同使用者方向交替假設）推斷，旗標 `direction_flags`＝`escort_suspected`（他人連刷）/`state_conflict`（交替矛盾或占用數 0 時離開）。
+5. 持續狀態：`app/main.py:lifespan` 啟動 `door_mode_heartbeat()`（15s loop）與 RFID loop；heartbeat 每輪呼叫 `sync_door_hardware_state` 對 persisted `DoorControlSettings` 強制每日 auto-lock / first-scan hold。
+
+Auth 是 one gate, two credential sources:
+
+- `app/routers/dependencies.py:get_current_admin` — `Authorization: Bearer <jwt>` 優先, `admin_token` Cookie 後備；每 `/admin/*` route 必須 declare `Depends(get_current_admin)`,未登入 → 401。
+- Browser path: SPA 靠 Cookie（`frontend/src/services/api.ts` `withCredentials: true`）;程式 path: `POST /auth/token` 以服務帳號帳密換 JWT（`app/services/admin_management.py` 的 `account_type='service'` 帳號, `SERVICE_TOKEN_EXPIRE_MINUTES=60`)。
+- `mcp_server/backend.py:BackendClient` 只 centralises auth: lazy token fetch → cache → `Bearer` header → 401 時 refresh 一次並 retry once;tool functions 從未 see token。
+
+SPA 是 client-side routed, not server-rendered:
+
+- `frontend/src/App.tsx` react-router-dom tree;`basename` = `import.meta.env.DEV ? '/' : '/admin'`。
+- `components/auth/ProtectedRoute.tsx` gates `/dashboard/*` via `authService.checkAuth()`;未 authenticated → `Navigate to="/login"`。
+- Pages → `src/services/*Service.ts` → `src/services/api.ts`（axios, 401 interceptor → `/admin/login`）→ 後端 `/admin/*`。
+- 後端 serves the built bundle: `app/main.py:serve_spa` returns `frontend/dist/index.html` for every `/admin/{path}`;`/assets` mount 為 SPA static;legacy `/dashboard/*` 307 → `/admin/dashboard/*`。
+- 路由 registration order matters: `admin.router`（prefix `/admin`）is included BEFORE the `/admin/{full_path:path}` catch-all — new admin API endpoints MUST go into `app/routers/admin.py`, otherwise the catch-all swallows them and returns HTML.
+
+## Key Directories
+
+| Path | Purpose |
+|------|---------|
+| `app/main.py` | entrypoint: lifespan、heartbeat、RFID handler、mode-switch endpoint、SPA serving |
+| `app/routers/` | `web.py`（`/`、`/login`、`/auth/token`、`/register`、`/check_status/*`）、`admin.py`（`/admin/*` CRUD + door control）、`api.py`（`/api/*`, DEV_MODE-only scan）、`dependencies.py`（auth gate） |
+| `app/services/` | `door_mode.py`（mode/schedule state machine）、`registration.py`（binding session）、`access_tracking.py`（單讀卡機進出方向交替推斷＋代開/狀態衝突旗標，純函數）、`gpio_control.py`、`rfid_reader.py`、`auth.py`（JWT+bcrypt）、`admin_management.py`（service accounts）、`card_uid.py`（iOS NFC → RFID UID normalize）、`telegram.py` |
+| `app/database.py` | SQLAlchemy models + `init_db()` + `_ensure_runtime_columns()`（SQLite-safe 欄位 additions） |
+| `app/config.py` | 所有 env 變讀 at import + fail-fast validation（single place to add a setting） |
+| `app/versioning.py` | runtime version source：`VERSION` file（`APP_VERSION` env 覆寫）→ `GET /api/version` build metadata |
+| `app/timezone.py` | naive-UTC storage ↔ `Asia/Taipei` display helpers |
+| `frontend/src/` | `App.tsx` routing、`pages/dashboard/*`、`services/*Service.ts`、`components/{ui,layout,auth,meta}/*`、`types/index.ts`、`lib/utils.ts`（`cn()`）、`config/navigation.ts` |
+| `mcp_server/` | `server.py`（15 FastMCP tools + Bearer middleware）、`backend.py`、`config.py`、`rate_limiter.py` |
+| `tests/` | stdlib `unittest`, mirrors module names |
+| `scripts/` | `check_version.py`（CI version gate）、`create_mcp_service_account.py`（service-account CLI） |
+| `templates/` `static/` | Jinja2 fallback login page + CSS（only used when `frontend/dist` missing） |
+| `.github/workflows/docker-image.yml` | CI: version check → backend tests → frontend build → arm64 build+push |
+| `DEPLOY_MCP.md` | two-phase production rollout runbook（staging tag → `:dev`, Watchtower timing） |
+
+## Development Commands
+
 ```bash
-python3 -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-```
+# Backend (macOS: no evdev/RPi.GPIO → DEV_MODE=true)
+.venv-backend/bin/python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
-### 前端開發
-```bash
-cd frontend && npm run dev
-```
+# Frontend dev server (Vite proxies /login,/logout,/admin,/register,/check_status,/mode,/me → :8000)
+npm --prefix frontend run dev -- --host 0.0.0.0 --port 5173
 
-### Docker 部署
+# Tests (full suite needs requirements-dev.txt)
+.venv-backend/bin/python -m unittest discover -s tests
+python -m unittest tests/test_card_uid.py          # CI-gated subset, stdlib-only
 
-#### 建置多平台映像
-```bash
-# 設置 buildx builder（首次）
-docker buildx create --use --name multiarch
+# Frontend gates
+npm --prefix frontend run build                    # tsc -b && vite build
+npm --prefix frontend run lint                     # eslint flat config
 
-# 建置並推送 ARM64 映像檔（手動發版時一定要帶版本號與 build args）
-VERSION=$(cat VERSION)
-GIT_SHA=$(git rev-parse HEAD)
-BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+# Version gate (run before any release build)
+python scripts/check_version.py [--tag v<version>]
 
+# Release build (ARM64; VERSION/GIT_SHA/BUILD_TIME must be passed)
 docker buildx build --platform linux/arm64 \
-  --build-arg APP_VERSION=$VERSION \
-  --build-arg GIT_SHA=$GIT_SHA \
-  --build-arg BUILD_TIME=$BUILD_TIME \
-  -t bs10081/moli-door:$VERSION \
-  -t bs10081/moli-door:dev \
-  -t bs10081/moli-door:latest \
-  --push .
-```
+  --build-arg APP_VERSION="$(cat VERSION)" --build-arg GIT_SHA="$(git rev-parse HEAD)" \
+  --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  -t bs10081/moli-door:dev -t bs10081/moli-door:latest --push .
 
-手動 `docker buildx build` 時，必須先確認 `VERSION`、`frontend/package.json`、`frontend/package-lock.json` 已同步更新到同一個版本號，並將該版本號帶入 image tag 與 `APP_VERSION` build arg；否則執行中的版本資訊可能退回成預設值。
+# MCP image (separate deps)
+docker buildx build --platform linux/arm64 -f Dockerfile.mcp -t bs10081/moli-door-mcp:dev --push .
 
-#### 樹莓派部署
-```bash
-# 拉取最新映像檔並重啟
+# Raspberry Pi deploy (ssh alias `moli-door`)
 ssh moli-door "cd /home/pi/Host/MOLi-stalknlock && docker compose pull && docker compose up -d"
 ```
 
-#### 樹莓派本地建置（備用）
-僅在無法使用 Docker Hub 時使用：
-```bash
-ssh moli-door "cd /home/pi/Host/MOLi-stalknlock && docker compose build && docker compose up -d"
-```
+## Code Conventions & Common Patterns
 
-## 架構說明
+- Python: `snake_case` modules, `UPPER_CASE` module-level string constants as the enum system (`MODE_NORMAL = "normal"`, `SCHEDULE_PHASE_*`, `ACCESS_DECISION_*`) — no `enum`; mirror the same literals in `frontend/src/types/index.ts` (`DoorAccessMode`, `DoorSchedulePhase`). Newer modules use `from __future__ import annotations` + `str | None`; older use `Optional[...]` — match the file you edit.
+- Router shape: `router = APIRouter(prefix="/admin", tags=["admin"])`; handler declares `db: Session = Depends(get_db)` and `current_admin: dict = Depends(get_current_admin)`; raise `HTTPException(code, "中文 detail")`; return plain dicts whose `message` is Chinese text the SPA renders verbatim.
+- Testability convention: services accept `now: Optional[datetime] = None` and default to `app.timezone.utcnow()`; tests inject `now` or `unittest.mock.patch` instead of freezing time.
+- Time invariant: SQLite stores **naive UTC** (`utcnow()`); aware UTC for in-memory (`utcnow_aware()`); display via `to_app_timezone`/`serialize_datetime`; convert local inputs via `app_time_to_utc_naive`. NEVER `datetime.utcnow()`.
+- Error typing: domain exceptions carry meaning (`CardUIDNormalizationError(ValueError)`, `BackendError`); MCP tools never raise — `_safe()` converts failure to an error dict.
+- MCP tool shape: `@mcp.tool(annotations=READ_ONLY|WRITE|DESTRUCTIVE)`; the Chinese docstring is model-facing (states rate-limit and read-only effects); state-changing tools check `_rate_limited(action, limit)` first; `door_set_mode` re-GETs status and returns `verified` + `verification_checks` — never claim unverified success.
+- Frontend: `export const xxxService = { fn: async (...) => api.post(...) }` plain object (not class); pages `export const XxxPage: React.FC`; helpers are module-level `const` arrow fns above the page component. Import via `@/` alias (both `vite.config.ts` alias and `tsconfig.app.json` `paths`), e.g. `import { Card } from '@/components/ui/card'`.
+- Shared API shapes live in `frontend/src/types/index.ts`; UI primitives in `frontend/src/components/ui/*` are hand-rolled on **`@base-ui/react`** (NOT Radix/shadcn CLI: primitives wrap `@base-ui/react/*` via `useRender`/`mergeProps`, variants via `cva`, classes via `cn()` from `src/lib/utils.ts`); sidebar nav is data in `src/config/navigation.ts` (`NavItem.id`/`href` must match `App.tsx` route paths).
+- TS style: no semicolons, single quotes, `verbatimModuleSyntax` (`import x from`), strict + `noUnusedLocals`.
+- Version sync: `VERSION` == `frontend/package.json` `version`; git tag must be `v<version>`. Bump all three in one commit.
+- DB evolution: add columns through `app/database.py:_ensure_runtime_columns()` (idempotent `ALTER` with default) so existing SQLite files keep working; do NOT hand-edit `data/moli_door.db`.
+- Root-level `*.py` are historical, not imported by `app/`: `door_system.py` (Flask-era), `check_db.py` (psycopg2), `migrate_*.py`, `create_*.py`, `register_user.py`, `view_sqlite.py`, and the whole `mm/` directory (legacy standalone prototype) — hardcoded paths (`/home/pi/Host/molidorbackend/...`). Same for the stray `app/main_fix.py` (inside `app/` but never imported by anything). NEVER extend or infer current behavior from them.
+- DB file path gotcha: `DATABASE_URL` default is `sqlite:///./moli_door.db` (cwd-relative), so running the backend from the repo root silently uses the stray root `moli_door.db`; production `.env.example` uses `sqlite:///./data/moli_door.db` (compose mounts `./data`). All `*.db` are gitignored — check which file you're actually touching before inspecting data.
+- `AGENTS.md` is the only maintained instruction source; `CLAUDE.md` is a pointer to it — never duplicate guidance there, edit `AGENTS.md` only.
 
-### 路由結構
-- `/` - Web 路由 (web.py): 登入、註冊頁面
-- `/api/*` - API 端點 (api.py): RFID 掃描、模擬刷卡
-- `/admin/*` - 管理 API (admin.py): CRUD、開門、記錄查詢
-- `/dashboard/*` - React SPA (前端管理介面)
+## Important Files
 
-### 資料庫模型 (app/database.py)
-- **users**: 使用者 (student_id, name, email, telegram_id, is_active)
-- **cards**: 卡片 (rfid_uid, user_id, nickname, is_active) - 支援一人多卡
-- **access_logs**: 存取記錄 (user_id, card_id, action, timestamp)
-- **registration_sessions**: 卡片綁定暫存 (step, first_uid, expires_at, completed, nickname)
-- **admins**: 管理員帳號 (username, password_hash, name, sub)
+- Entry points: `app/main.py`（`app = FastAPI(...)`, `lifespan`, `handle_rfid_scan`）, `mcp_server/server.py`（`python -m mcp_server.server`）, `frontend/src/App.tsx`.
+- Config: `.env.example`（full variable inventory — copy to `.env`; `.env` is gitignored）, `app/config.py`, `mcp_server/config.py`, `docker-compose.yml`（`cap_add: SYS_RAWIO` + `systempaths=unconfined` + `network_mode: host`; `hermes-mcp` is `watchtower.enable=false`）, `VERSION`.
+- Contract surfaces: `app/routers/admin.py` ↔ `frontend/src/services/adminService.ts` ↔ `mcp_server/server.py` — three views of the same endpoints; change all three together.
+- Docs: `README.md`（user-facing setup）, `DEPLOY_MCP.md`（production rollout + rollback runbook）.
 
-### 核心服務
-- **rfid_reader.py**: RFID 讀卡機 (evdev)，支援 DEV_MODE 模擬
-- **gpio_control.py**: GPIO 門鎖控制 (RPi.GPIO)
-- **telegram.py**: Telegram 通知
-- **auth.py**: JWT 身份驗證
+## Runtime/Tooling Preferences
 
-## 環境變數
+- Python 3.11 is the target (`python:3.11-slim`, CI `3.11`); `requirements.txt` pins `fastapi==0.109.0`, `sqlalchemy==2.0.25`. `requirements-dev.txt` is the hardware-free macOS/Windows set (`sqlalchemy==2.0.45`, no `evdev`/`RPi.GPIO`) — use it for local dev and tests, with `DEV_MODE=true`.
+- Three separate dependency sets, never merged: `requirements.txt`（backend image）, `requirements-dev.txt`（local）, `mcp_server/requirements.txt`（`mcp>=1.12.4` + `httpx` + `uvicorn>=0.30` — the `mcp` SDK needs newer Starlette than pinned FastAPI allows).
+- Local interpreter: `.venv-backend/` (git-untracked; `.venv-mcp` reserved for the MCP SDK). Hardware guards are import-conditional (`EVDEV_AVAILABLE`, `GPIO_AVAILABLE` + `MockGPIO`) so the app imports cleanly on macOS.
+- Frontend: Node 20 + npm + Vite 7 + `react-router-dom` 7 + Tailwind v4; no Bun, no pnpm. `npm ci` before `npm run build`.
+- Configuration is env-only (12-factor): `app/config.py` calls `load_dotenv()` at import, `mcp_server/config.py` reads `os.getenv` at import — no CLI flags for the app; new settings go through those two modules.
+- MCP refuses to bind `0.0.0.0` (`resolve_bind_host()` raises); it binds the detected `tailscale0` IP or explicit `MCP_HOST`.
 
-**必須設置的變數**（參考 `.env.example`）：
+## Testing & QA
 
-### 安全性配置（必需）
-- `JWT_SECRET_KEY`: JWT 簽章密鑰（**必須設置！**建議 32+ 字元）
-  ```bash
-  # 生成方式
-  python -c 'import secrets; print(secrets.token_urlsafe(32))'
-  ```
-- `JWT_ALGORITHM`: JWT 演算法（預設 HS256）
-- `ACCESS_TOKEN_EXPIRE_MINUTES`: Token 有效期（預設 480 分鐘 = 8 小時）
-- `RATE_LIMIT_ENABLED`: 是否啟用登入速率限制（預設 true）
-- `RATE_LIMIT_PER_MINUTE`: 每分鐘最大登入嘗試次數（預設 5）
-
-### 系統配置
-- `DEV_MODE`: 開發模式（禁用實際 RFID 和 GPIO）
-- `DATABASE_URL`: SQLite 資料庫路徑（預設 `sqlite:///./data/moli_door.db`）
-- `BOT_TOKEN` / `TG_CHAT_ID`: Telegram 通知設定
-- `RFID_DEVICE_PATH`: USB RFID 設備路徑（如 `/dev/input/by-id/usb-Sycreader...`）
-- `LOCK_PIN`: GPIO 門鎖控制腳位（預設 16）
-- `LOCK_ACTIVE_LEVEL`: 門鎖觸發電平（1=HIGH, 0=LOW）
-- `LOCK_DURATION`: 開門持續秒數（預設 3）
-- `REGISTER_TIMEOUT`: 卡片綁定超時秒數（預設 90）
-
-## 安全性功能
-
-本系統已實作以下安全性機制：
-
-- ✅ **JWT 環境變數化**：SECRET_KEY 從環境變數讀取，啟動時強制驗證
-- ✅ **登入速率限制**：防止暴力破解（5 次/分鐘）
-- ✅ **Cookie 安全屬性**：`httponly=True`, `secure=True`, `samesite=strict`
-- ✅ **Docker 最小權限**：使用 `cap_add: SYS_RAWIO` 取代 `privileged`
-- ✅ **管理員專屬綁定**：公開註冊路由已移除，所有操作需管理員權限
-
-## 部署檢查清單
-
-部署前請確認：
-- [ ] 已設置唯一的 `JWT_SECRET_KEY`（≥32 字元）
-- [ ] `.env` 檔案已配置完整（參考 `.env.example`）
-- [ ] Docker 容器使用 `cap_add` 而非 `privileged`
-- [ ] 手動 `buildx` 發版時已輸入正確版本號，並傳入 `APP_VERSION`、`GIT_SHA`、`BUILD_TIME`
-- [ ] 速率限制已測試（5 次失敗登入後鎖定 1 分鐘）
-- [ ] HTTPS 已啟用（Cookie secure 屬性生效）
-
-## RFID 刷卡流程
-
-1. `rfid_reader.py` 讀取卡號 → 呼叫 `handle_rfid_scan()`
-2. 檢查資料庫是否有活躍的 `RegistrationSession`
-   - **有** → 註冊模式（二次刷卡確認綁定）
-   - **無** → 正常模式（查詢卡片、檢查使用者/卡片啟用狀態、開門）
-3. 發送 Telegram 通知
-4. 記錄至 `access_logs`
-
-## 卡片綁定流程（僅管理員）
-
-**重要**：公開註冊路由已移除，所有綁定操作需透過管理介面執行。
-
-### 方式一：新增使用者並綁定卡片（UsersPage）
-1. 登入管理介面 → 使用者管理
-2. 點擊「新增用戶並綁定卡片」
-3. 填寫學號、姓名、Email、Telegram ID、卡片別名
-4. 點擊「開始綁定」→ 90 秒內刷卡兩次
-5. 系統輪詢綁定狀態，顯示步驟進度（Step 1/2 → Step 2/2）
-
-### 方式二：為現有使用者綁定新卡片（CardsPage）
-1. 登入管理介面 → 卡片管理
-2. 點擊「新增卡片」→ 選擇使用者 → 填寫卡片別名
-3. 點擊「使用綁定模式」→ 90 秒內刷卡兩次
-4. 系統輪詢綁定狀態，顯示倒數計時和步驟進度
-
-### 後端 API 端點（需管理員 Cookie）
-- `POST /register`: 啟動綁定 session（需 `admin_token` Cookie）
-- `GET /check_status/{student_id}`: 輪詢綁定狀態（需 `admin_token` Cookie）
-
-**注意**：這兩個端點已強制驗證管理員身份，未登入會返回 401 錯誤。
-
-## 專案結構
-
-- `app/` - FastAPI 後端
-  - `main.py` - 主程式入口、RFID 處理邏輯
-  - `database.py` - SQLAlchemy ORM 模型
-  - `config.py` - 環境變數配置
-  - `routers/` - API 路由（api.py, admin.py, web.py）
-  - `services/` - 核心服務（rfid_reader, gpio_control, telegram, auth）
-- `frontend/` - React + TypeScript 前端
-  - `src/pages/` - 頁面元件
-  - `src/services/` - API 服務層（`cardBindingService.ts` 處理綁定功能）
-  - `src/components/` - UI 元件
-- `templates/` - Jinja2 模板（僅保留 login.html 作為備用）
-- `static/` - CSS 靜態資源
+- Framework: stdlib `unittest` only (no pytest, no frontend test framework). Files mirror modules: `tests/test_<module>.py`, run with `python -m unittest tests/test_x.py` or `discover -s tests`.
+- Verified local result: `.venv-backend/bin/python -m unittest discover -s tests` → 55 tests, 6 skipped (`test_mcp_tool_metadata` self-skips via `skipIf(mcp is None)` because the MCP SDK lives in the other env). Bare `python3` fails 4 modules on missing `httpx`/`uvicorn` — install `requirements-dev.txt` first.
+- Test isolation gotcha: `app.database` binds `engine`/`SessionLocal` at first import from `DATABASE_URL`; a test module needing an isolated DB must rebind `database.engine`, `database.SessionLocal` AND `dependencies.SessionLocal` (by-value import) — do not rely on test-file ordering. See `tests/test_bearer_auth.py`; test modules that import app code first must also set `DEV_MODE`/`JWT_SECRET_KEY` env before the import (`config.py` validates at import).
+- CI gate is narrow: only `tests/test_card_uid.py` + `npm run build`; the rest is not CI-enforced, so a regression in `door_mode.py`/`admin.py` ships silently.
+- Contract-test style to follow: assert exact normalized values (`convert_ios_serial_to_rfid_uid("F2:F1:51:14") == "0340914674"`), raised exception types, MCP `ToolAnnotations` hints, and HTTP behavior via `httpx.MockTransport` (`tests/test_mcp_backend.py`).
+- Manual smoke for runtime surfaces (no harness exists): `POST /api/dev/simulate-scan` or `/admin/door/simulate-scan` (DEV_MODE only), `GET /admin/door/status`, `/admin/door` page rendering, `GET /api/version` for build metadata.
+- MCP verification order (from `DEPLOY_MCP.md`): `hermes-mcp` `/health` → `tunnel-client doctor` → tunnel `/ui` ready → ChatGPT tool list → read-only `door_get_status` → only then a human-triggered `door_unlock`.

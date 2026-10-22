@@ -73,6 +73,10 @@ class AccessLog(Base):
     card_id = Column(String(36), ForeignKey("cards.id"), nullable=True)  # 記錄使用哪張卡
     rfid_uid = Column(String(50))
     action = Column(String(10))
+    # 單讀卡機下的推斷方向："entry"|"exit"|None（None = 本功能上線前的歷史紀錄）
+    direction = Column(String(10), nullable=True)
+    # 方向可信度旗標，逗號分隔："escort_suspected"（疑似代開）,"state_conflict"（交替假設矛盾）
+    direction_flags = Column(String(50), nullable=True)
     timestamp = Column(TIMESTAMP(timezone=True), server_default=func.now())
 
 class DoorEvent(Base):
@@ -145,6 +149,21 @@ def _ensure_runtime_columns():
     """Apply lightweight SQLite-safe schema additions needed by newer code paths."""
     inspector = inspect(engine)
     table_names = set(inspector.get_table_names())
+
+    if "access_logs" in table_names:
+        column_names = {column["name"] for column in inspector.get_columns("access_logs")}
+        if "direction" not in column_names:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE access_logs ADD COLUMN direction VARCHAR(10)")
+                )
+            column_names.add("direction")
+        if "direction_flags" not in column_names:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE access_logs ADD COLUMN direction_flags VARCHAR(50)")
+                )
+            column_names.add("direction_flags")
 
     if "registration_sessions" in table_names:
         column_names = {column["name"] for column in inspector.get_columns("registration_sessions")}

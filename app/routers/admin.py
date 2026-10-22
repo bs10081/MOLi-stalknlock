@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import Optional, List
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from app.database import get_db, User, Card, Admin, AccessLog, DoorEvent, generate_uuid
 from app.routers.dependencies import get_current_admin
@@ -29,6 +29,7 @@ from app.services.gpio_control import open_lock, get_lock_runtime_status
 from app.services.auth import hash_password
 from app.services.rfid_reader import rfid_reader
 from app.config import DEV_MODE, LOCK_DURATION
+from app.services.access_tracking import DIRECTION_ENTRY, DIRECTION_EXIT
 from app.timezone import app_time_to_utc_naive, now_app_timezone, serialize_datetime
 
 log = logging.getLogger(__name__)
@@ -852,10 +853,82 @@ async def get_access_logs(
             "student_id": user.student_id if user else "N/A",
             "rfid_uid": log_entry.rfid_uid,
             "action": log_entry.action,
+            "direction": log_entry.direction,
+            "direction_flags": log_entry.direction_flags.split(",") if log_entry.direction_flags else None,
             "timestamp": serialize_datetime(log_entry.timestamp)
         })
 
     return result
+
+
+@router.get("/logs/daily-audit")
+async def get_daily_audit_summary(
+    date: Optional[str] = None,
+    current_admin: dict = Depends(get_current_admin),
+    db: Session = Depends(get_db)
+):
+    """取得指定日期（Asia/Taipei）的首次到站／最後離開稽核彙總。
+
+    方向為單讀卡機下的推斷值；带旗標（疑似代開/狀態衝突）的事件會另行列出供人工核對。
+    """
+    if date:
+        try:
+            day_start_local = datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="日期格式需為 YYYY-MM-DD")
+    else:
+        today = now_app_timezone()
+        day_start_local = today.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+
+    window_start = app_time_to_utc_naive(day_start_local)
+    window_end = app_time_to_utc_naive(day_start_local + timedelta(days=1))
+
+    rows = (
+        db.query(AccessLog, User)
+        .outerjoin(User, AccessLog.user_id == User.id)
+        .filter(
+            AccessLog.direction.isnot(None),
+            AccessLog.timestamp >= window_start,
+            AccessLog.timestamp < window_end,
+        )
+        .order_by(AccessLog.timestamp.asc(), AccessLog.id.asc())
+        .all()
+    )
+
+    def _person(access_log, user):
+        return {
+            "user_id": access_log.user_id,
+            "user_name": user.name if user else "未知",
+            "student_id": user.student_id if user else "N/A",
+            "timestamp": serialize_datetime(access_log.timestamp),
+        }
+
+    first_entry = next(
+        (_person(a, u) for a, u in rows if a.direction == DIRECTION_ENTRY), None
+    )
+    last_exit = next(
+        (_person(a, u) for a, u in reversed(rows) if a.direction == DIRECTION_EXIT), None
+    )
+    flagged = [
+        {
+            "id": a.id,
+            "timestamp": serialize_datetime(a.timestamp),
+            "user_name": u.name if u else "未知",
+            "direction": a.direction,
+            "flags": a.direction_flags.split(",") if a.direction_flags else [],
+        }
+        for a, u in rows
+        if a.direction_flags
+    ]
+
+    return {
+        "date": day_start_local.date().isoformat(),
+        "first_entry": first_entry,
+        "last_exit": last_exit,
+        "entry_count": sum(1 for a, _ in rows if a.direction == DIRECTION_ENTRY),
+        "exit_count": sum(1 for a, _ in rows if a.direction == DIRECTION_EXIT),
+        "flagged_events": flagged,
+    }
 
 @router.get("/stats")
 async def get_stats(
