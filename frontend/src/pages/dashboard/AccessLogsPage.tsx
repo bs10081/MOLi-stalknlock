@@ -25,6 +25,9 @@ function renderDirectionCell(log: AccessLog) {
       <Badge variant={log.direction === 'entry' ? 'info' : 'secondary'} size="sm">
         {DIRECTION_LABELS[log.direction] ?? log.direction}
       </Badge>
+      {log.direction_source === 'camera' && (
+        <Badge variant="secondary" size="sm">鏡頭確認</Badge>
+      )}
       {(log.direction_flags ?? []).map((flag) => (
         <Badge key={flag} variant="warning" size="sm" className="gap-1">
           <ShieldAlert className="h-3 w-3" />
@@ -64,7 +67,7 @@ const DailyAuditCard: React.FC<{ audit: DailyAuditSummary }> = ({ audit }) => (
         <div>
           <CardTitle>每日稽核：{audit.date}</CardTitle>
           <CardDescription>
-            方向為單讀卡機下的推斷值（第一筆推為進入，其後交替）；「{FLAG_LABELS.escort_suspected}」「{FLAG_LABELS.state_conflict}」事件請人工核對。
+            方向為單讀卡機下的推斷值（第一筆推為進入，其後交替），鏡頭確認過的以鏡頭為準；「{FLAG_LABELS.escort_suspected}」「{FLAG_LABELS.state_conflict}」事件請人工核對。
           </CardDescription>
         </div>
       </div>

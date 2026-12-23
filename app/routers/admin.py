@@ -570,13 +570,15 @@ async def delete_admin(
 
     return {"message": f"管理員 {admin_name} 已刪除"}
 
-@router.post("/door/unlock")
-async def remote_unlock(
+async def request_remote_unlock(
+    db: Session,
     background_tasks: BackgroundTasks,
-    current_admin: dict = Depends(get_current_admin),
-    db: Session = Depends(get_db)
-):
-    """遠程開門"""
+    current_admin: dict,
+    source: str,
+    reason: str = "",
+) -> dict:
+    """觸發開門、寫入事件並發送通知；後台與監視系統共用。reason 會附在事件說明與通知。"""
+    reason_note = f"（{reason}）" if reason else ""
     current_status = _build_door_status_payload(db)
 
     if current_status["door_state"] == "held_open":
@@ -584,9 +586,9 @@ async def remote_unlock(
             admin_id=current_admin["id"],
             admin_name=current_admin["name"],
             action="remote_unlock",
-            source="door_control_ui",
+            source=source,
             result="accepted",
-            description="門目前已維持解鎖，略過額外開門請求。",
+            description="門目前已維持解鎖，略過額外開門請求。" + reason_note,
         )
         db.add(event)
         db.commit()
@@ -611,15 +613,15 @@ async def remote_unlock(
         admin_id=current_admin["id"],
         admin_name=current_admin["name"],
         action="remote_unlock",
-        source="door_control_ui",
+        source=source,
         result="accepted",
-        description=f"遠程開門請求已送出，預計持續 {LOCK_DURATION} 秒",
+        description=f"遠程開門請求已送出，預計持續 {LOCK_DURATION} 秒{reason_note}",
     )
     db.add(event)
     db.commit()
 
     # 背景發送通知
-    message = f"🚪 遠程開門操作\n操作者：{current_admin['name']}"
+    message = f"🚪 遠程開門操作\n操作者：{current_admin['name']}{reason_note}"
     background_tasks.add_task(send_telegram, message)
 
     log.info(f"🚪 Admin {current_admin['name']} triggered remote unlock")
@@ -630,6 +632,16 @@ async def remote_unlock(
         "lock_duration_seconds": LOCK_DURATION,
         "status": _build_door_status_payload(db),
     }
+
+
+@router.post("/door/unlock")
+async def remote_unlock(
+    background_tasks: BackgroundTasks,
+    current_admin: dict = Depends(get_current_admin),
+    db: Session = Depends(get_db)
+):
+    """遠程開門"""
+    return await request_remote_unlock(db, background_tasks, current_admin, source="door_control_ui")
 
 
 @router.put("/door/settings")
@@ -855,6 +867,7 @@ async def get_access_logs(
             "action": log_entry.action,
             "direction": log_entry.direction,
             "direction_flags": log_entry.direction_flags.split(",") if log_entry.direction_flags else None,
+            "direction_source": log_entry.direction_source,
             "timestamp": serialize_datetime(log_entry.timestamp)
         })
 

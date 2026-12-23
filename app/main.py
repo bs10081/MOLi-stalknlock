@@ -221,22 +221,22 @@ async def handle_normal_mode(card_uid: str, db: Session, card: Optional[Card] = 
     flags_suffix = f" (flags: {','.join(direction_decision.flags)})" if direction_decision.flags else ""
     log.info(f"🧭 Inferred direction: {direction_decision.direction}{flags_suffix}")
 
-    async def background_tasks():
-        with SessionLocal() as background_db:
-            try:
-                background_db.add(AccessLog(
-                    user_id=user_id,
-                    card_id=card_id,
-                    rfid_uid=card_uid,
-                    action="entry",
-                    direction=direction_decision.direction,
-                    direction_flags=direction_decision.flags_csv,
-                ))
-                background_db.commit()
-            except Exception as exc:
-                background_db.rollback()
-                log.error(f"Failed to log access: {exc}")
+    # 推斷後立即寫入，中間不讓出事件迴圈，避免鏡頭同時改正前一筆而寫入過期的方向
+    try:
+        db.add(AccessLog(
+            user_id=user_id,
+            card_id=card_id,
+            rfid_uid=card_uid,
+            action="entry",
+            direction=direction_decision.direction,
+            direction_flags=direction_decision.flags_csv,
+        ))
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        log.error(f"Failed to log access: {exc}")
 
+    async def background_tasks():
         greeting = "歡迎！" if direction_decision.direction == DIRECTION_ENTRY else ""
         direction_label = DIRECTION_LABELS[direction_decision.direction]
         flag_note = ""

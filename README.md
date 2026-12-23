@@ -151,6 +151,40 @@ static/               # CSS 靜態資源
 - **CardsPage**：為現有使用者綁定新卡片
 - **PersonnelPage**：完整的人員管理 CRUD
 
+## 監視系統帳號
+
+門口鏡頭等監視系統使用專用的服務帳號，與門禁互相核對進出。它只能呼叫下列端點，其他管理功能一律回 403。
+
+| 端點 | 用途 | 權限 |
+|---|---|---|
+| `GET /api/door/recent-unlocks` | 查詢最近的開鎖時間與門是否常開 | 預設開放 |
+| `PUT /api/door/unlocks/{id}/direction` | 回報鏡頭看到的進出方向 | 預設開放 |
+| `POST /api/door/unlock` | 遠端開門 | 預設關閉，以 `allow-unlock` 開啟 |
+
+```bash
+# 建立帳號，secret 只顯示一次
+docker compose exec moli-door python -m scripts.create_mcp_service_account create --username monitor --monitor
+
+# 開啟或關閉開門權限，下一次請求就生效
+docker compose exec moli-door python -m scripts.create_mcp_service_account allow-unlock --username monitor
+docker compose exec moli-door python -m scripts.create_mcp_service_account deny-unlock --username monitor
+
+# 以帳密換取短效 token，再呼叫端點
+curl -X POST http://<主機>:8000/auth/token -d 'username=monitor' --data-urlencode 'password=<secret>'
+curl -H 'Authorization: Bearer <token>' 'http://<主機>:8000/api/door/recent-unlocks?seconds=120'
+curl -X PUT -H 'Authorization: Bearer <token>' -d 'direction=entry' http://<主機>:8000/api/door/unlocks/<id>/direction
+curl -X POST -H 'Authorization: Bearer <token>' --data-urlencode 'reason=手勢開門' http://<主機>:8000/api/door/unlock
+```
+
+- **開鎖時間**：只有刷卡紀錄的 `id`、`source`（`rfid` 或 `remote_unlock`）與時間，不含姓名、學號與卡號。遠端開鎖的 `id` 為 `null`。
+- **進出方向**：單讀卡機的方向是依「上次進、這次出」推斷，漏刷一次後會一路相反。回報 `entry` 或 `exit` 後，系統會改正該筆，並重算同一人之後的推斷，直到下一筆鏡頭確認過的紀錄。確認過的紀錄在 `GET /admin/logs` 的 `direction_source` 為 `camera`。
+  - 監視系統帳號只能改最近 10 分鐘內的紀錄，超過時與紀錄不存在一樣回 404；管理員不受限。
+  - 回報 `auto` 會取消確認，恢復成推斷值。
+  - 同一人短時間內連刷時，每一筆都要回報同一個方向，否則後面的推斷會相反。
+- **遠端開門**：與後台的遠端開門共用流程，會寫入門禁事件（來源為 `monitor`）並發送 Telegram 通知。
+
+`rotate`、`disable`、`enable` 的用法與其他服務帳號相同。2.5.0 以前的版本不會限制帳號類型，退回舊版前，先執行 `disable` 停用監視系統帳號。
+
 ## 環境變數
 
 **完整清單請參考 `.env.example` 檔案**。

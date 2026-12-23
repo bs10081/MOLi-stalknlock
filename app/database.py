@@ -77,6 +77,8 @@ class AccessLog(Base):
     direction = Column(String(10), nullable=True)
     # 方向可信度旗標，逗號分隔："escort_suspected"（疑似代開）,"state_conflict"（交替假設矛盾）
     direction_flags = Column(String(50), nullable=True)
+    # 方向來源：None = 依刷卡交替推斷；"camera" = 由鏡頭確認
+    direction_source = Column(String(10), nullable=True)
     timestamp = Column(TIMESTAMP(timezone=True), server_default=func.now())
 
 class DoorEvent(Base):
@@ -128,6 +130,8 @@ class Admin(Base):
     password_hash = Column(String(255), nullable=False)
     name = Column(String(50), nullable=False)
     # 'human' = 後台真人管理員；'service' = 程式化服務帳號（如 Hermes MCP）
+    # 'service_monitor' = 監視系統，只能查詢最近開鎖時間與回報刷卡方向
+    # 'service_monitor_open' = 監視系統，另可遠端開門
     account_type = Column(String(20), nullable=False, default="human")
     # 停用後該帳號的所有 token 立即失效（_resolve_admin 每次請求都會檢查）
     is_enabled = Column(Boolean, nullable=False, default=True)
@@ -164,6 +168,12 @@ def _ensure_runtime_columns():
                     text("ALTER TABLE access_logs ADD COLUMN direction_flags VARCHAR(50)")
                 )
             column_names.add("direction_flags")
+        if "direction_source" not in column_names:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE access_logs ADD COLUMN direction_source VARCHAR(10)")
+                )
+            column_names.add("direction_source")
 
     if "registration_sessions" in table_names:
         column_names = {column["name"] for column in inspector.get_columns("registration_sessions")}
