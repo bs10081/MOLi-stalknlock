@@ -9,6 +9,11 @@
 from typing import Optional
 from fastapi import Cookie, Header, HTTPException
 from app.database import SessionLocal, Admin
+from app.services.admin_management import (
+    ADMIN_ACCOUNT_TYPES,
+    MONITOR_ACCOUNT_TYPES,
+    MONITOR_OPEN_ACCOUNT_TYPE,
+)
 from app.services.auth import verify_access_token
 import logging
 
@@ -69,7 +74,45 @@ def get_optional_admin(
     authorization: Optional[str] = Header(None),
 ) -> Optional[dict]:
     """Return the current admin if the token is valid and the admin still exists."""
-    return _resolve_admin(_select_token(admin_token, authorization))
+    admin = _resolve_admin(_select_token(admin_token, authorization))
+    if admin and admin["account_type"] not in ADMIN_ACCOUNT_TYPES:
+        return None
+    return admin
+
+
+def _authenticate(admin_token: Optional[str], authorization: Optional[str]) -> dict:
+    """驗證憑證並回傳帳號資訊，不檢查帳號類型；失敗時拋出 401。"""
+    token = _select_token(admin_token, authorization)
+    if not token:
+        log.warning("⚠️ Unauthorized access attempt: No admin token provided")
+        raise HTTPException(status_code=401, detail="未授權：請先登入")
+
+    admin = _resolve_admin(token)
+    if not admin:
+        log.warning("⚠️ Unauthorized access attempt: Invalid token or admin disabled")
+        raise HTTPException(status_code=401, detail="登入已過期或憑證無效")
+
+    return admin
+
+
+def require_account_types(allowed: frozenset[str]):
+    """建立只允許指定帳號類型的 Dependency；類型不符時拋出 403。"""
+
+    def dependency(
+        admin_token: Optional[str] = Cookie(None, alias="admin_token"),
+        authorization: Optional[str] = Header(None),
+    ) -> dict:
+        account = _authenticate(admin_token, authorization)
+        if account["account_type"] not in allowed:
+            log.warning(f"⚠️ Forbidden: {account['username']} (type={account['account_type']})")
+            raise HTTPException(status_code=403, detail="此帳號沒有執行這項操作的權限")
+        return account
+
+    return dependency
+
+
+get_monitor = require_account_types(ADMIN_ACCOUNT_TYPES | MONITOR_ACCOUNT_TYPES)
+get_monitor_opener = require_account_types(ADMIN_ACCOUNT_TYPES | {MONITOR_OPEN_ACCOUNT_TYPE})
 
 
 def get_current_admin(
@@ -101,15 +144,9 @@ def get_current_admin(
 
     Raises:
         HTTPException 401: 未提供 token、token 無效、或帳號已停用
+        HTTPException 403: 帳號類型不具管理員權限（例如監視系統帳號）
     """
-    token = _select_token(admin_token, authorization)
-    if not token:
-        log.warning("⚠️ Unauthorized access attempt: No admin token provided")
-        raise HTTPException(status_code=401, detail="未授權：請先登入")
+    return _require_admin(admin_token, authorization)
 
-    admin = _resolve_admin(token)
-    if not admin:
-        log.warning("⚠️ Unauthorized access attempt: Invalid token or admin disabled")
-        raise HTTPException(status_code=401, detail="登入已過期或憑證無效")
 
-    return admin
+_require_admin = require_account_types(ADMIN_ACCOUNT_TYPES)

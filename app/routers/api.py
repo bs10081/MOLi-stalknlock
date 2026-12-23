@@ -1,13 +1,19 @@
-from fastapi import APIRouter, Request, Depends, HTTPException, Form
+from datetime import timedelta
+
+from fastapi import APIRouter, BackgroundTasks, Request, Depends, HTTPException, Form, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 import logging
 
-from app.database import get_db, Card, AccessLog
-from app.routers.dependencies import get_current_admin
+from app.database import get_db, Card, AccessLog, DoorControlSettings, DoorEvent
+from app.routers.admin import request_remote_unlock
+from app.routers.dependencies import get_current_admin, get_monitor, get_monitor_opener
+from app.services.access_tracking import DIRECTION_LABELS, apply_camera_direction
+from app.services.door_mode import SCHEDULE_PHASE_HELD_OPEN, evaluate_schedule
 from app.services.telegram import send_telegram
 from app.services.rfid_reader import rfid_reader
 from app.config import DEV_MODE
+from app.timezone import serialize_datetime, utcnow
 from app.versioning import get_build_info
 
 log = logging.getLogger(__name__)
@@ -18,6 +24,75 @@ router = APIRouter(prefix="/api", tags=["api"])
 async def api_version():
     """Return the runtime application version and build metadata."""
     return get_build_info()
+
+
+@router.get("/door/recent-unlocks")
+async def api_recent_unlocks(
+    seconds: int = Query(default=120, ge=1, le=600, description="查詢最近幾秒內的開鎖紀錄"),
+    _: dict = Depends(get_monitor),
+    db: Session = Depends(get_db),
+):
+    """回傳門是否常開，以及最近 N 秒內刷卡通過與遠端開鎖的時間。
+
+    刷卡另附紀錄 id，供回報方向使用；遠端開鎖的 id 為 None。
+    不含姓名、學號、卡號與管理員名稱；不寫入資料庫，也不操作門鎖。
+    """
+    cutoff = utcnow() - timedelta(seconds=seconds)
+    settings = db.query(DoorControlSettings).filter(DoorControlSettings.id == 1).first()
+
+    swipes = db.query(AccessLog.timestamp, AccessLog.id).filter(
+        AccessLog.action == "entry", AccessLog.timestamp >= cutoff
+    )
+    remote_unlocks = db.query(DoorEvent.created_at).filter(
+        DoorEvent.action == "remote_unlock",
+        DoorEvent.result == "accepted",
+        DoorEvent.created_at >= cutoff,
+    )
+    unlocks = [(at, "rfid", log_id) for at, log_id in swipes]
+    unlocks += [(at, "remote_unlock", None) for (at,) in remote_unlocks]
+    unlocks.sort(key=lambda unlock: unlock[0])
+
+    return {
+        "door_unlocked": settings is not None
+        and evaluate_schedule(settings).phase == SCHEDULE_PHASE_HELD_OPEN,
+        "window_seconds": seconds,
+        "unlocks": [
+            {"id": log_id, "source": source, "at": serialize_datetime(at)} for at, source, log_id in unlocks
+        ],
+    }
+
+
+@router.put("/door/unlocks/{log_id}/direction")
+async def api_correct_direction(
+    log_id: int,
+    direction: str = Form(..., description="鏡頭看到的方向：entry 或 exit"),
+    account: dict = Depends(get_monitor),
+    db: Session = Depends(get_db),
+):
+    """以鏡頭看到的方向改正一筆刷卡，並重算同一人之後的推斷方向。"""
+    if direction not in DIRECTION_LABELS:
+        raise HTTPException(422, "direction 需為 entry 或 exit")
+    access_log = db.query(AccessLog).filter(AccessLog.id == log_id, AccessLog.action == "entry").first()
+    if access_log is None:
+        raise HTTPException(404, "刷卡紀錄不存在")
+
+    changed = apply_camera_direction(db, access_log, direction)
+    db.commit()
+    log.info(f"🧭 {account['username']} confirmed access log {log_id} as {direction} ({changed} changed)")
+    return {"id": log_id, "direction": direction, "changed": changed}
+
+
+@router.post("/door/unlock")
+async def api_unlock_door(
+    background_tasks: BackgroundTasks,
+    reason: str = Form("", max_length=100, description="開門原因，附在事件說明與通知"),
+    account: dict = Depends(get_monitor_opener),
+    db: Session = Depends(get_db),
+):
+    """由監視系統觸發遠端開門；事件來源記為 monitor。"""
+    result = await request_remote_unlock(db, background_tasks, account, source="monitor", reason=reason.strip())
+    return {key: result[key] for key in ("message", "lock_duration_seconds")}
+
 
 @router.post("/scan")
 async def api_scan(

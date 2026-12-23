@@ -6,6 +6,8 @@
 - escort_suspected：其他使用者在門開窗（window）內接連刷卡 → 可能是代開/同行通行。
 - state_conflict：交替假設被打破（本人 window 內連刷）或推論占用人數為 0 時卻出現
   離開（代表有人沒刷卡就進去了，即被代開放行）。
+鏡頭看到實際方向時，apply_camera_direction 會改正該筆，並重算同一人之後的推斷，
+避免漏刷一次後方向一路相反。
 所有函式接受注入 now（naive UTC，對應 SQLite 儲存），便於測試。
 """
 
@@ -15,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.database import AccessLog
@@ -26,6 +28,8 @@ DIRECTION_EXIT = "exit"
 
 FLAG_ESCORT_SUSPECTED = "escort_suspected"
 FLAG_STATE_CONFLICT = "state_conflict"
+
+DIRECTION_SOURCE_CAMERA = "camera"
 
 DIRECTION_LABELS = {DIRECTION_ENTRY: "進入", DIRECTION_EXIT: "離開"}
 FLAG_LABELS = {FLAG_ESCORT_SUSPECTED: "疑似代開", FLAG_STATE_CONFLICT: "狀態衝突"}
@@ -116,3 +120,43 @@ def count_inferred_occupancy(db: Session) -> int:
         db.query(func.count(AccessLog.id)).filter(AccessLog.direction == DIRECTION_EXIT).scalar() or 0
     )
     return max(0, entry_count - exit_count)
+
+
+def _opposite(direction: str) -> str:
+    return DIRECTION_EXIT if direction == DIRECTION_ENTRY else DIRECTION_ENTRY
+
+
+def apply_camera_direction(db: Session, access_log: AccessLog, direction: str) -> int:
+    """以鏡頭看到的方向改正一筆刷卡，並重算同一人之後的推斷；回傳方向有變動的筆數。
+
+    重算到下一筆鏡頭確認過的紀錄為止，沒有方向的歷史紀錄不動。呼叫端負責 commit。
+    """
+    if direction not in DIRECTION_LABELS:
+        raise ValueError(f"不支援的方向：{direction}")
+
+    changed = int(access_log.direction != direction)
+    access_log.direction = direction
+    access_log.direction_source = DIRECTION_SOURCE_CAMERA
+    # 方向已確認，不再是交替假設的矛盾；疑似代開仍保留
+    flags = [f for f in (access_log.direction_flags or "").split(",") if f and f != FLAG_STATE_CONFLICT]
+    access_log.direction_flags = ",".join(flags) or None
+
+    later_logs = (
+        db.query(AccessLog)
+        .filter(
+            AccessLog.user_id == access_log.user_id,
+            AccessLog.direction.isnot(None),
+            or_(
+                AccessLog.timestamp > access_log.timestamp,
+                and_(AccessLog.timestamp == access_log.timestamp, AccessLog.id > access_log.id),
+            ),
+        )
+        .order_by(AccessLog.timestamp.asc(), AccessLog.id.asc())
+    )
+    for later in later_logs:
+        if later.direction_source == DIRECTION_SOURCE_CAMERA:
+            break
+        direction = _opposite(direction)
+        changed += int(later.direction != direction)
+        later.direction = direction
+    return changed

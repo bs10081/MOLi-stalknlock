@@ -34,6 +34,7 @@ export interface AccessLog {
   action: 'entry' | 'register'
   direction?: 'entry' | 'exit' | null
   direction_flags?: string[] | null
+  direction_source?: 'camera' | null
   timestamp: string
 }
 

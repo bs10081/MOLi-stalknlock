@@ -22,6 +22,7 @@ from app.services.registration import (
     start_registration_session,
 )
 from app.services.telegram import send_telegram
+from app.services.admin_management import SERVICE_ACCOUNT_TYPES
 from app.services.auth import verify_password, create_access_token
 from app.config import (
     COOKIE_SECURE,
@@ -134,7 +135,7 @@ async def issue_token(
         log.warning(f"⚠️ Token requested for disabled account: {username}")
         raise HTTPException(status_code=403, detail="帳號已停用")
 
-    is_service = admin.account_type == "service"
+    is_service = admin.account_type in SERVICE_ACCOUNT_TYPES
     expires_minutes = SERVICE_TOKEN_EXPIRE_MINUTES if is_service else ACCESS_TOKEN_EXPIRE_MINUTES
     token = create_access_token(
         data={
