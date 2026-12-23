@@ -8,16 +8,21 @@ import logging
 from app.database import get_db, Card, AccessLog, DoorControlSettings, DoorEvent
 from app.routers.admin import request_remote_unlock
 from app.routers.dependencies import get_current_admin, get_monitor, get_monitor_opener
-from app.services.access_tracking import DIRECTION_LABELS, apply_camera_direction
+from app.services.access_tracking import DIRECTION_LABELS, apply_camera_direction, clear_camera_direction
+from app.services.admin_management import MONITOR_ACCOUNT_TYPES
 from app.services.door_mode import SCHEDULE_PHASE_HELD_OPEN, evaluate_schedule
 from app.services.telegram import send_telegram
 from app.services.rfid_reader import rfid_reader
-from app.config import DEV_MODE
+from app.config import ACCESS_TRACKING_WINDOW_SECONDS, DEV_MODE
 from app.timezone import serialize_datetime, utcnow
 from app.versioning import get_build_info
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["api"])
+
+# 監視系統帳號可查詢與改正的刷卡範圍（秒）
+MONITOR_LOOKBACK_SECONDS = 600
+DIRECTION_AUTO = "auto"
 
 
 @router.get("/version")
@@ -28,7 +33,7 @@ async def api_version():
 
 @router.get("/door/recent-unlocks")
 async def api_recent_unlocks(
-    seconds: int = Query(default=120, ge=1, le=600, description="查詢最近幾秒內的開鎖紀錄"),
+    seconds: int = Query(default=120, ge=1, le=MONITOR_LOOKBACK_SECONDS, description="查詢最近幾秒內的開鎖紀錄"),
     _: dict = Depends(get_monitor),
     db: Session = Depends(get_db),
 ):
@@ -65,21 +70,31 @@ async def api_recent_unlocks(
 @router.put("/door/unlocks/{log_id}/direction")
 async def api_correct_direction(
     log_id: int,
-    direction: str = Form(..., description="鏡頭看到的方向：entry 或 exit"),
+    direction: str = Form(..., description="鏡頭看到的方向：entry 或 exit；auto 取消確認"),
     account: dict = Depends(get_monitor),
     db: Session = Depends(get_db),
 ):
-    """以鏡頭看到的方向改正一筆刷卡，並重算同一人之後的推斷方向。"""
-    if direction not in DIRECTION_LABELS:
-        raise HTTPException(422, "direction 需為 entry 或 exit")
+    """以鏡頭看到的方向改正一筆刷卡，並重算同一人之後的推斷方向。
+
+    auto 會取消先前的確認，恢復成推斷值。監視系統帳號只能改最近的紀錄，管理員不受限。
+    """
+    if direction != DIRECTION_AUTO and direction not in DIRECTION_LABELS:
+        raise HTTPException(422, "direction 需為 entry、exit 或 auto")
     access_log = db.query(AccessLog).filter(AccessLog.id == log_id, AccessLog.action == "entry").first()
     if access_log is None:
         raise HTTPException(404, "刷卡紀錄不存在")
 
-    changed = apply_camera_direction(db, access_log, direction)
+    cutoff = utcnow() - timedelta(seconds=MONITOR_LOOKBACK_SECONDS)
+    if account["account_type"] in MONITOR_ACCOUNT_TYPES and access_log.timestamp < cutoff:
+        raise HTTPException(409, "只能改正最近 10 分鐘內的刷卡紀錄")
+
+    if direction == DIRECTION_AUTO:
+        changed = clear_camera_direction(db, access_log, ACCESS_TRACKING_WINDOW_SECONDS)
+    else:
+        changed = apply_camera_direction(db, access_log, direction)
     db.commit()
-    log.info(f"🧭 {account['username']} confirmed access log {log_id} as {direction} ({changed} changed)")
-    return {"id": log_id, "direction": direction, "changed": changed}
+    log.info(f"🧭 {account['username']} set access log {log_id} to {direction} ({changed} changed)")
+    return {"id": log_id, "direction": access_log.direction, "changed": changed}
 
 
 @router.post("/door/unlock")

@@ -178,6 +178,9 @@ curl -X POST -H 'Authorization: Bearer <token>' --data-urlencode 'reason=手勢�
 
 - **開鎖時間**：只有刷卡紀錄的 `id`、`source`（`rfid` 或 `remote_unlock`）與時間，不含姓名、學號與卡號。遠端開鎖的 `id` 為 `null`。
 - **進出方向**：單讀卡機的方向是依「上次進、這次出」推斷，漏刷一次後會一路相反。回報 `entry` 或 `exit` 後，系統會改正該筆，並重算同一人之後的推斷，直到下一筆鏡頭確認過的紀錄。確認過的紀錄在 `GET /admin/logs` 的 `direction_source` 為 `camera`。
+  - 監視系統帳號只能改最近 10 分鐘內的紀錄，超過回 409；管理員不受限。
+  - 回報 `auto` 會取消確認，恢復成推斷值。
+  - 同一人短時間內連刷時，每一筆都要回報同一個方向，否則後面的推斷會相反。
 - **遠端開門**：與後台的遠端開門共用流程，會寫入門禁事件（來源為 `monitor`）並發送 Telegram 通知。
 
 `rotate`、`disable`、`enable` 的用法與其他服務帳號相同。2.5.0 以前的版本不會限制帳號類型，退回舊版前，先執行 `disable` 停用監視系統帳號。

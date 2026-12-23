@@ -16,7 +16,7 @@ MOLi-stalknlock — RFID 門禁系統（FastAPI + SQLAlchemy/SQLite 後端、Rea
 1. `app/services/rfid_reader.py`（evdev scan loop, `SCANCODE_MAP` → digits）→ callback `app/main.py:handle_rfid_scan`。
 2. `handle_rfid_scan` 檢查 active `RegistrationSession`（`app/services/registration.py`）→ 分支 `handle_register_mode`（二次刷卡綁定）或 `handle_normal_mode`（正常通行）。
 3. 決策純 function：`app/services/door_mode.py` — `resolve_effective_access_mode`（default mode + `weekday_mode_overrides`）與 `evaluate_schedule`（`SCHEDULE_PHASE_*`）→ `get_card_access_decision`（`ACCESS_DECISION_*`）。
-4. 副作用：`app/services/gpio_control.py`（relay: `open_lock`/`hold_unlock`/`force_lock`）+ `app/services/telegram.py` + 記錄 `access_logs`/`door_events`；`access_logs.direction` 由 `access_tracking.decide_direction`（同使用者方向交替假設）推斷，旗標 `direction_flags`＝`escort_suspected`（他人連刷）/`state_conflict`（交替矛盾或占用數 0 時離開）。鏡頭以 `PUT /api/door/unlocks/{id}/direction` 確認方向後，`direction_source`＝`camera`，並由 `access_tracking.apply_camera_direction` 重算同一人之後的推斷。
+4. 副作用：`app/services/gpio_control.py`（relay: `open_lock`/`hold_unlock`/`force_lock`）+ `app/services/telegram.py` + 記錄 `access_logs`/`door_events`；`access_logs.direction` 由 `access_tracking.decide_direction`（同使用者方向交替假設）推斷，旗標 `direction_flags`＝`escort_suspected`（他人連刷）/`state_conflict`（交替矛盾或占用數 0 時離開）。鏡頭以 `PUT /api/door/unlocks/{id}/direction` 確認方向後，`direction_source`＝`camera`，並由 `access_tracking.apply_camera_direction` 重算同一人之後的推斷；`direction=auto` 取消確認。
 5. 持續狀態：`app/main.py:lifespan` 啟動 `door_mode_heartbeat()`（15s loop）與 RFID loop；heartbeat 每輪呼叫 `sync_door_hardware_state` 對 persisted `DoorControlSettings` 強制每日 auto-lock / first-scan hold。
 
 Auth 是 one gate, two credential sources:

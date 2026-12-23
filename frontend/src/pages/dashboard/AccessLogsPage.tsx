@@ -67,7 +67,7 @@ const DailyAuditCard: React.FC<{ audit: DailyAuditSummary }> = ({ audit }) => (
         <div>
           <CardTitle>每日稽核：{audit.date}</CardTitle>
           <CardDescription>
-            方向為單讀卡機下的推斷值（第一筆推為進入，其後交替）；「{FLAG_LABELS.escort_suspected}」「{FLAG_LABELS.state_conflict}」事件請人工核對。
+            方向為單讀卡機下的推斷值（第一筆推為進入，其後交替），鏡頭確認過的以鏡頭為準；「{FLAG_LABELS.escort_suspected}」「{FLAG_LABELS.state_conflict}」事件請人工核對。
           </CardDescription>
         </div>
       </div>
