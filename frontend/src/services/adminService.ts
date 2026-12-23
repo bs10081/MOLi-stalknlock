@@ -2,6 +2,7 @@ import api from './api'
 import type {
   Admin,
   AccessLog,
+  DailyAuditSummary,
   DoorAccessMode,
   DoorEvent,
   DoorStatus,
@@ -53,6 +54,13 @@ export const adminService = {
   getLogs: async (limit = 50) => {
     const response = await api.get<AccessLog[]>('/admin/logs', {
       params: { limit },
+    })
+    return response.data
+  },
+
+  getDailyAudit: async (date?: string) => {
+    const response = await api.get<DailyAuditSummary>('/admin/logs/daily-audit', {
+      params: date ? { date } : {},
     })
     return response.data
   },

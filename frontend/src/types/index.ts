@@ -32,7 +32,34 @@ export interface AccessLog {
   student_id?: string
   rfid_uid: string
   action: 'entry' | 'register'
+  direction?: 'entry' | 'exit' | null
+  direction_flags?: string[] | null
+  direction_source?: 'camera' | null
   timestamp: string
+}
+
+export interface AuditPerson {
+  user_id: string
+  user_name: string
+  student_id: string
+  timestamp: string
+}
+
+export interface AuditFlaggedEvent {
+  id: number
+  timestamp: string
+  user_name: string
+  direction: 'entry' | 'exit'
+  flags: string[]
+}
+
+export interface DailyAuditSummary {
+  date: string
+  first_entry: AuditPerson | null
+  last_exit: AuditPerson | null
+  entry_count: number
+  exit_count: number
+  flagged_events: AuditFlaggedEvent[]
 }
 
 export type DoorAccessMode = 'normal' | 'always_locked' | 'first_scan_hold' | 'first_scan_flex'

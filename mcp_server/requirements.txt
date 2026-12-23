@@ -1,0 +1,12 @@
+# Hermes MCP server — standalone dependency set (separate from the backend's
+# pinned FastAPI 0.109, which is incompatible with the Starlette that `mcp` needs).
+# Install into the MCP server's own venv / Docker stage, NOT the backend's.
+
+# Model Context Protocol SDK (FastMCP, Streamable HTTP transport)
+mcp>=1.12.4
+
+# HTTP client used to call the MOLi backend REST API
+httpx==0.27.0
+
+# ASGI server
+uvicorn[standard]>=0.30.0

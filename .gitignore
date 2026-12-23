@@ -15,6 +15,9 @@ downloads/
 eggs/
 .eggs/
 lib/
+# The frontend source helper directory is application code, not Python build output.
+!/frontend/src/lib/
+!/frontend/src/lib/*.ts
 lib64/
 parts/
 sdist/
@@ -137,6 +140,7 @@ celerybeat.pid
 *.env
 .envrc
 .venv
+.venv-mcp
 env/
 venv/
 ENV/

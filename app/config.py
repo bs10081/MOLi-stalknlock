@@ -27,6 +27,9 @@ LOCK_DURATION = int(os.getenv("LOCK_DURATION", "3"))
 # Registration
 REGISTER_TIMEOUT = int(os.getenv("REGISTER_TIMEOUT", "90"))
 
+# 進出方向推斷（單讀卡機交替狀態推斷）：判定「連刷/代開」訊號的時間窗（秒）
+ACCESS_TRACKING_WINDOW_SECONDS = int(os.getenv("ACCESS_TRACKING_WINDOW_SECONDS", "15"))
+
 # Cookies
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 
@@ -61,6 +64,8 @@ if len(JWT_SECRET_KEY) < 32 and not DEV_MODE:
 
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "480"))
+# 服務帳號（如 Hermes MCP）的 token 效期較短，縮小外洩暴露窗口；MCP 端會自動續期。
+SERVICE_TOKEN_EXPIRE_MINUTES = int(os.getenv("SERVICE_TOKEN_EXPIRE_MINUTES", "60"))
 
 # ==================== 速率限制 ====================
 RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").lower() == "true"

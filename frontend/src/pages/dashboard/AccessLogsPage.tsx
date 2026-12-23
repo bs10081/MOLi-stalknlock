@@ -4,14 +4,97 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Badge } from '@/components/ui/badge'
-import { Search, Download, FileSearch } from 'lucide-react'
+import { Search, Download, FileSearch, LogIn, LogOut, ShieldAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { adminService } from '@/services/adminService'
-import type { AccessLog } from '@/types'
+import type { AccessLog, DailyAuditSummary } from '@/types'
 import { formatDateForFileName, formatDateTime } from '@/lib/dateTime'
+
+const DIRECTION_LABELS: Record<string, string> = { entry: '進入', exit: '離開' }
+const FLAG_LABELS: Record<string, string> = {
+  escort_suspected: '疑似代開',
+  state_conflict: '狀態衝突',
+}
+
+function renderDirectionCell(log: AccessLog) {
+  if (!log.direction) {
+    return <span className="text-text-secondary text-xs">未推斷</span>
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Badge variant={log.direction === 'entry' ? 'info' : 'secondary'} size="sm">
+        {DIRECTION_LABELS[log.direction] ?? log.direction}
+      </Badge>
+      {log.direction_source === 'camera' && (
+        <Badge variant="secondary" size="sm">鏡頭確認</Badge>
+      )}
+      {(log.direction_flags ?? []).map((flag) => (
+        <Badge key={flag} variant="warning" size="sm" className="gap-1">
+          <ShieldAlert className="h-3 w-3" />
+          {FLAG_LABELS[flag] ?? flag}
+        </Badge>
+      ))}
+    </div>
+  )
+}
+
+function AuditPersonSlot({ icon, label, person }: { icon: React.ReactNode; label: string; person: DailyAuditSummary['first_entry'] }) {
+  return (
+    <div className="flex items-start gap-3 rounded-[24px] border border-border/60 bg-white/80 p-4">
+      <span className="mt-0.5 text-primary">{icon}</span>
+      <div className="min-w-0">
+        <p className="text-xs font-semibold tracking-wide text-text-secondary">{label}</p>
+        {person ? (
+          <>
+            <p className="truncate text-base font-semibold text-text-primary">{person.user_name}</p>
+            <p className="font-mono text-xs text-text-secondary">{formatDateTime(person.timestamp, { hour: '2-digit', minute: '2-digit' })}</p>
+          </>
+        ) : (
+          <p className="text-sm text-text-secondary">資料不足</p>
+        )}
+      </div>
+    </div>
+  )
+}
+
+const DailyAuditCard: React.FC<{ audit: DailyAuditSummary }> = ({ audit }) => (
+  <Card className="mb-6">
+    <CardHeader className="pb-0">
+      <div className="flex items-start gap-3">
+        <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-primary/8 text-primary">
+          <ShieldAlert className="h-5 w-5" />
+        </span>
+        <div>
+          <CardTitle>每日稽核：{audit.date}</CardTitle>
+          <CardDescription>
+            方向為單讀卡機下的推斷值（第一筆推為進入，其後交替），鏡頭確認過的以鏡頭為準；「{FLAG_LABELS.escort_suspected}」「{FLAG_LABELS.state_conflict}」事件請人工核對。
+          </CardDescription>
+        </div>
+      </div>
+    </CardHeader>
+    <CardContent className="p-6">
+      <div className="grid gap-4 sm:grid-cols-2">
+        <AuditPersonSlot icon={<LogIn className="h-5 w-5" />} label="當日第一位抵達" person={audit.first_entry} />
+        <AuditPersonSlot icon={<LogOut className="h-5 w-5" />} label="當日最後離開" person={audit.last_exit} />
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-2 text-sm text-text-secondary">
+        <span>進入 {audit.entry_count} 次</span>
+        <span>・</span>
+        <span>離開 {audit.exit_count} 次</span>
+        {audit.flagged_events.length > 0 && (
+          <>
+            <span>・</span>
+            <span>{audit.flagged_events.length} 筆事件需人工核對（見下方旗標）</span>
+          </>
+        )}
+      </div>
+    </CardContent>
+  </Card>
+)
 
 export const AccessLogsPage: React.FC = () => {
   const [logs, setLogs] = useState<AccessLog[]>([])
+  const [audit, setAudit] = useState<DailyAuditSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [searchTerm, setSearchTerm] = useState('')
@@ -24,8 +107,12 @@ export const AccessLogsPage: React.FC = () => {
     try {
       setLoading(true)
       setError(null)
-      const data = await adminService.getLogs()
+      const [data, auditData] = await Promise.all([
+        adminService.getLogs(),
+        adminService.getDailyAudit().catch(() => null),
+      ])
       setLogs(data)
+      setAudit(auditData)
     } catch (err: any) {
       console.error('Failed to load logs:', err)
       setError(err.response?.data?.detail || '載入存取記錄失敗')
@@ -35,12 +122,14 @@ export const AccessLogsPage: React.FC = () => {
   }
 
   const handleExport = () => {
-    const headers = ['時間', '使用者', '卡片 ID', '動作']
+    const headers = ['時間', '使用者', '卡片 ID', '動作', '方向', '方向旗標']
     const rows = filteredLogs.map(log => [
       formatDateTime(log.timestamp),
       log.user_name,
       log.rfid_uid.slice(-8),
       log.action === 'entry' ? '開門' : '註冊',
+      log.direction ? DIRECTION_LABELS[log.direction] ?? log.direction : '',
+      (log.direction_flags ?? []).map((flag) => FLAG_LABELS[flag] ?? flag).join(' '),
     ])
 
     const csv = [headers, ...rows].map(row => row.join(',')).join('\n')
@@ -107,6 +196,8 @@ export const AccessLogsPage: React.FC = () => {
         }
       />
 
+      {audit && <DailyAuditCard audit={audit} />}
+
       <Card>
         <CardHeader className="pb-0">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
@@ -142,6 +233,7 @@ export const AccessLogsPage: React.FC = () => {
                   <TableHead>使用者</TableHead>
                   <TableHead>卡片 ID</TableHead>
                   <TableHead>動作</TableHead>
+                  <TableHead>方向（推斷）</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -164,6 +256,7 @@ export const AccessLogsPage: React.FC = () => {
                         {log.action === 'entry' ? '開門' : '註冊'}
                       </Badge>
                     </TableCell>
+                    <TableCell>{renderDirectionCell(log)}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -193,6 +286,8 @@ export const AccessLogsPage: React.FC = () => {
                 <div className="text-sm text-text-secondary">
                   卡片 ID：<span className="font-mono font-medium text-text-primary">{log.rfid_uid.slice(-8)}</span>
                 </div>
+
+                <div className="mt-2">{renderDirectionCell(log)}</div>
               </div>
             ))}
           </div>

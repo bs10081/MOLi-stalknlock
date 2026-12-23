@@ -26,6 +26,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY VERSION ./VERSION
 COPY app/ ./app/
+COPY scripts/ ./scripts/
 COPY templates/ ./templates/
 COPY static/ ./static/
 COPY --from=frontend-builder /frontend/dist ./frontend/dist/

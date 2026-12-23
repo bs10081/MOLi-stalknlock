@@ -73,6 +73,12 @@ class AccessLog(Base):
     card_id = Column(String(36), ForeignKey("cards.id"), nullable=True)  # 記錄使用哪張卡
     rfid_uid = Column(String(50))
     action = Column(String(10))
+    # 單讀卡機下的推斷方向："entry"|"exit"|None（None = 本功能上線前的歷史紀錄）
+    direction = Column(String(10), nullable=True)
+    # 方向可信度旗標，逗號分隔："escort_suspected"（疑似代開）,"state_conflict"（交替假設矛盾）
+    direction_flags = Column(String(50), nullable=True)
+    # 方向來源：None = 依刷卡交替推斷；"camera" = 由鏡頭確認
+    direction_source = Column(String(10), nullable=True)
     timestamp = Column(TIMESTAMP(timezone=True), server_default=func.now())
 
 class DoorEvent(Base):
@@ -123,6 +129,12 @@ class Admin(Base):
     username = Column(String(50), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     name = Column(String(50), nullable=False)
+    # 'human' = 後台真人管理員；'service' = 程式化服務帳號（如 Hermes MCP）
+    # 'service_monitor' = 監視系統，只能查詢最近開鎖時間與回報刷卡方向
+    # 'service_monitor_open' = 監視系統，另可遠端開門
+    account_type = Column(String(20), nullable=False, default="human")
+    # 停用後該帳號的所有 token 立即失效（_resolve_admin 每次請求都會檢查）
+    is_enabled = Column(Boolean, nullable=False, default=True)
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
 
 def get_db():
@@ -142,6 +154,27 @@ def _ensure_runtime_columns():
     inspector = inspect(engine)
     table_names = set(inspector.get_table_names())
 
+    if "access_logs" in table_names:
+        column_names = {column["name"] for column in inspector.get_columns("access_logs")}
+        if "direction" not in column_names:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE access_logs ADD COLUMN direction VARCHAR(10)")
+                )
+            column_names.add("direction")
+        if "direction_flags" not in column_names:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE access_logs ADD COLUMN direction_flags VARCHAR(50)")
+                )
+            column_names.add("direction_flags")
+        if "direction_source" not in column_names:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("ALTER TABLE access_logs ADD COLUMN direction_source VARCHAR(10)")
+                )
+            column_names.add("direction_source")
+
     if "registration_sessions" in table_names:
         column_names = {column["name"] for column in inspector.get_columns("registration_sessions")}
         if "last_status" not in column_names:
@@ -149,6 +182,21 @@ def _ensure_runtime_columns():
                 connection.execute(
                     text("ALTER TABLE registration_sessions ADD COLUMN last_status VARCHAR(50)")
                 )
+
+    if "admins" in table_names:
+        column_names = {column["name"] for column in inspector.get_columns("admins")}
+        if "account_type" not in column_names:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE admins ADD COLUMN account_type VARCHAR(20) NOT NULL DEFAULT 'human'"
+                )
+            column_names.add("account_type")
+        if "is_enabled" not in column_names:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE admins ADD COLUMN is_enabled BOOLEAN NOT NULL DEFAULT 1"
+                )
+            column_names.add("is_enabled")
 
     if "door_control_settings" in table_names:
         column_names = {column["name"] for column in inspector.get_columns("door_control_settings")}

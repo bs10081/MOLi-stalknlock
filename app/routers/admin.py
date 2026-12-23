@@ -1,11 +1,11 @@
 import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException, Cookie, BackgroundTasks, Form
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Form
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import Optional, List
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from app.database import get_db, User, Card, Admin, AccessLog, DoorEvent, generate_uuid
 from app.routers.dependencies import get_current_admin
@@ -29,6 +29,7 @@ from app.services.gpio_control import open_lock, get_lock_runtime_status
 from app.services.auth import hash_password
 from app.services.rfid_reader import rfid_reader
 from app.config import DEV_MODE, LOCK_DURATION
+from app.services.access_tracking import DIRECTION_ENTRY, DIRECTION_EXIT
 from app.timezone import app_time_to_utc_naive, now_app_timezone, serialize_datetime
 
 log = logging.getLogger(__name__)
@@ -108,11 +109,10 @@ def _describe_scheduled_mode_change(
 
 @router.get("/users")
 async def list_users(
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """列出所有用戶及其卡片數"""
-    current_admin = get_current_admin(admin_token)
 
     users = db.query(User).all()
     result = []
@@ -138,11 +138,10 @@ async def create_user(
     email: Optional[str] = Form(None),
     telegram_id: Optional[str] = Form(None),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """新增使用者"""
-    current_admin = get_current_admin(admin_token)
 
     # 檢查學號是否已存在
     existing = db.query(User).filter(User.student_id == student_id).first()
@@ -171,11 +170,10 @@ async def create_user(
 @router.get("/users/{user_id}/cards")
 async def list_user_cards(
     user_id: str,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """查詢指定用戶的所有卡片"""
-    current_admin = get_current_admin(admin_token)
 
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -193,11 +191,10 @@ async def list_user_cards(
 
 @router.get("/cards")
 async def list_all_cards(
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """列出所有卡片及其擁有者"""
-    current_admin = get_current_admin(admin_token)
 
     cards = db.query(Card).all()
     result = []
@@ -223,11 +220,10 @@ async def create_card(
     ios_scan_text: Optional[str] = Form(None),
     nickname: Optional[str] = Form(None),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """新增卡片（手動輸入 RFID UID）"""
-    current_admin = get_current_admin(admin_token)
 
     # 檢查使用者是否存在
     user = db.query(User).filter(User.id == user_id).first()
@@ -270,7 +266,7 @@ async def create_card(
 async def start_card_binding(
     user_id: str = Form(...),
     nickname: Optional[str] = Form(None),
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """啟動刷卡綁定模式（為指定使用者綁定新卡片）
@@ -280,7 +276,6 @@ async def start_card_binding(
     - 直接操作資料庫（與 main.py 邏輯一致）
     - 支援卡片別名參數
     """
-    current_admin = get_current_admin(admin_token)
 
     # 查詢使用者
     user = db.query(User).filter(User.id == user_id).first()
@@ -311,11 +306,10 @@ async def start_card_binding(
 async def delete_user(
     user_id: str,
     background_tasks: BackgroundTasks,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """刪除用戶及其所有卡片"""
-    current_admin = get_current_admin(admin_token)
 
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -341,11 +335,10 @@ async def delete_user(
 async def bulk_delete_users(
     user_ids: List[str] = Form(...),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """批量刪除用戶"""
-    current_admin = get_current_admin(admin_token)
 
     deleted_count = 0
     deleted_card_count = 0
@@ -373,11 +366,10 @@ async def bulk_delete_users(
 async def delete_card(
     card_id: str,
     background_tasks: BackgroundTasks,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """刪除指定卡片"""
-    current_admin = get_current_admin(admin_token)
 
     card = db.query(Card).filter(Card.id == card_id).first()
     if not card:
@@ -404,11 +396,10 @@ async def delete_card(
 async def bulk_delete_cards(
     card_ids: List[str] = Form(...),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """批量刪除卡片"""
-    current_admin = get_current_admin(admin_token)
 
     deleted_count = 0
 
@@ -435,11 +426,10 @@ async def update_card(
     nickname: Optional[str] = Form(None),
     is_active: str = Form("true"),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """修改卡片資料"""
-    current_admin = get_current_admin(admin_token)
 
     card = db.query(Card).filter(Card.id == card_id).first()
     if not card:
@@ -469,11 +459,10 @@ async def update_card(
 
 @router.get("/admins")
 async def list_admins(
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """列出所有管理員"""
-    current_admin = get_current_admin(admin_token)
 
     admins = db.query(Admin).all()
     return [{
@@ -489,11 +478,10 @@ async def create_admin(
     password: str = Form(...),
     name: str = Form(...),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """新增管理員"""
-    current_admin = get_current_admin(admin_token)
 
     # 檢查用戶名是否已存在
     if db.query(Admin).filter(Admin.username == username).first():
@@ -519,11 +507,10 @@ async def update_admin(
     name: Optional[str] = Form(None),
     password: Optional[str] = Form(None),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """修改管理員（密碼/姓名）"""
-    current_admin = get_current_admin(admin_token)
 
     admin = db.query(Admin).filter(Admin.id == admin_id).first()
     if not admin:
@@ -555,11 +542,10 @@ async def update_admin(
 async def delete_admin(
     admin_id: str,
     background_tasks: BackgroundTasks,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """刪除管理員（保留至少一個）"""
-    current_admin = get_current_admin(admin_token)
 
     # 檢查是否至少保留一個管理員
     admin_count = db.query(Admin).count()
@@ -584,14 +570,15 @@ async def delete_admin(
 
     return {"message": f"管理員 {admin_name} 已刪除"}
 
-@router.post("/door/unlock")
-async def remote_unlock(
+async def request_remote_unlock(
+    db: Session,
     background_tasks: BackgroundTasks,
-    admin_token: Optional[str] = Cookie(None),
-    db: Session = Depends(get_db)
-):
-    """遠程開門"""
-    current_admin = get_current_admin(admin_token)
+    current_admin: dict,
+    source: str,
+    reason: str = "",
+) -> dict:
+    """觸發開門、寫入事件並發送通知；後台與監視系統共用。reason 會附在事件說明與通知。"""
+    reason_note = f"（{reason}）" if reason else ""
     current_status = _build_door_status_payload(db)
 
     if current_status["door_state"] == "held_open":
@@ -599,9 +586,9 @@ async def remote_unlock(
             admin_id=current_admin["id"],
             admin_name=current_admin["name"],
             action="remote_unlock",
-            source="door_control_ui",
+            source=source,
             result="accepted",
-            description="門目前已維持解鎖，略過額外開門請求。",
+            description="門目前已維持解鎖，略過額外開門請求。" + reason_note,
         )
         db.add(event)
         db.commit()
@@ -626,15 +613,15 @@ async def remote_unlock(
         admin_id=current_admin["id"],
         admin_name=current_admin["name"],
         action="remote_unlock",
-        source="door_control_ui",
+        source=source,
         result="accepted",
-        description=f"遠程開門請求已送出，預計持續 {LOCK_DURATION} 秒",
+        description=f"遠程開門請求已送出，預計持續 {LOCK_DURATION} 秒{reason_note}",
     )
     db.add(event)
     db.commit()
 
     # 背景發送通知
-    message = f"🚪 遠程開門操作\n操作者：{current_admin['name']}"
+    message = f"🚪 遠程開門操作\n操作者：{current_admin['name']}{reason_note}"
     background_tasks.add_task(send_telegram, message)
 
     log.info(f"🚪 Admin {current_admin['name']} triggered remote unlock")
@@ -647,6 +634,16 @@ async def remote_unlock(
     }
 
 
+@router.post("/door/unlock")
+async def remote_unlock(
+    background_tasks: BackgroundTasks,
+    current_admin: dict = Depends(get_current_admin),
+    db: Session = Depends(get_db)
+):
+    """遠程開門"""
+    return await request_remote_unlock(db, background_tasks, current_admin, source="door_control_ui")
+
+
 @router.put("/door/settings")
 async def update_door_settings(
     access_mode: str = Form(...),
@@ -655,11 +652,10 @@ async def update_door_settings(
     first_unlock_time: Optional[str] = Form(None),
     apply_timing: str = Form(APPLY_TIMING_IMMEDIATE),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """更新門禁模式與每日首刷常開排程。"""
-    current_admin = get_current_admin(admin_token)
 
     if apply_timing not in {APPLY_TIMING_IMMEDIATE, APPLY_TIMING_NEXT_CYCLE}:
         raise HTTPException(400, "不支援的套用時機")
@@ -781,21 +777,19 @@ async def update_door_settings(
 
 @router.get("/door/status")
 async def get_door_status(
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """回傳門禁設備即時狀態與可用能力"""
-    current_admin = get_current_admin(admin_token)
     return _build_door_status_payload(db)
 
 @router.get("/door/events")
 async def get_door_events(
     limit: int = 20,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """查詢最近的門禁控制事件"""
-    current_admin = get_current_admin(admin_token)
 
     events = db.query(DoorEvent).order_by(DoorEvent.created_at.desc()).limit(limit).all()
     return [{
@@ -812,11 +806,10 @@ async def get_door_events(
 @router.post("/door/simulate-scan")
 async def simulate_door_scan(
     card_uid: str = Form(...),
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """管理後台使用的模擬刷卡入口（僅開發模式）"""
-    current_admin = get_current_admin(admin_token)
 
     if not DEV_MODE:
         raise HTTPException(403, "此功能僅在開發模式可用")
@@ -854,11 +847,10 @@ async def simulate_door_scan(
 @router.get("/logs")
 async def get_access_logs(
     limit: int = 50,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """查詢存取紀錄"""
-    current_admin = get_current_admin(admin_token)
 
     logs = db.query(AccessLog).order_by(AccessLog.timestamp.desc()).limit(limit).all()
 
@@ -873,18 +865,90 @@ async def get_access_logs(
             "student_id": user.student_id if user else "N/A",
             "rfid_uid": log_entry.rfid_uid,
             "action": log_entry.action,
+            "direction": log_entry.direction,
+            "direction_flags": log_entry.direction_flags.split(",") if log_entry.direction_flags else None,
+            "direction_source": log_entry.direction_source,
             "timestamp": serialize_datetime(log_entry.timestamp)
         })
 
     return result
 
+
+@router.get("/logs/daily-audit")
+async def get_daily_audit_summary(
+    date: Optional[str] = None,
+    current_admin: dict = Depends(get_current_admin),
+    db: Session = Depends(get_db)
+):
+    """取得指定日期（Asia/Taipei）的首次到站／最後離開稽核彙總。
+
+    方向為單讀卡機下的推斷值；带旗標（疑似代開/狀態衝突）的事件會另行列出供人工核對。
+    """
+    if date:
+        try:
+            day_start_local = datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="日期格式需為 YYYY-MM-DD")
+    else:
+        today = now_app_timezone()
+        day_start_local = today.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+
+    window_start = app_time_to_utc_naive(day_start_local)
+    window_end = app_time_to_utc_naive(day_start_local + timedelta(days=1))
+
+    rows = (
+        db.query(AccessLog, User)
+        .outerjoin(User, AccessLog.user_id == User.id)
+        .filter(
+            AccessLog.direction.isnot(None),
+            AccessLog.timestamp >= window_start,
+            AccessLog.timestamp < window_end,
+        )
+        .order_by(AccessLog.timestamp.asc(), AccessLog.id.asc())
+        .all()
+    )
+
+    def _person(access_log, user):
+        return {
+            "user_id": access_log.user_id,
+            "user_name": user.name if user else "未知",
+            "student_id": user.student_id if user else "N/A",
+            "timestamp": serialize_datetime(access_log.timestamp),
+        }
+
+    first_entry = next(
+        (_person(a, u) for a, u in rows if a.direction == DIRECTION_ENTRY), None
+    )
+    last_exit = next(
+        (_person(a, u) for a, u in reversed(rows) if a.direction == DIRECTION_EXIT), None
+    )
+    flagged = [
+        {
+            "id": a.id,
+            "timestamp": serialize_datetime(a.timestamp),
+            "user_name": u.name if u else "未知",
+            "direction": a.direction,
+            "flags": a.direction_flags.split(",") if a.direction_flags else [],
+        }
+        for a, u in rows
+        if a.direction_flags
+    ]
+
+    return {
+        "date": day_start_local.date().isoformat(),
+        "first_entry": first_entry,
+        "last_exit": last_exit,
+        "entry_count": sum(1 for a, _ in rows if a.direction == DIRECTION_ENTRY),
+        "exit_count": sum(1 for a, _ in rows if a.direction == DIRECTION_EXIT),
+        "flagged_events": flagged,
+    }
+
 @router.get("/stats")
 async def get_stats(
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """獲取統計數據"""
-    current_admin = get_current_admin(admin_token)
     
     # 使用 func.count() 而不是 .count()，避免查詢所有欄位
     user_count = db.query(func.count(User.id)).scalar()
@@ -934,11 +998,10 @@ async def update_user(
     telegram_id: Optional[str] = Form(None),
     is_active: str = Form("true"),
     background_tasks: BackgroundTasks = None,
-    admin_token: Optional[str] = Cookie(None),
+    current_admin: dict = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
     """修改用戶資料"""
-    current_admin = get_current_admin(admin_token)
 
     user = db.query(User).filter(User.id == user_id).first()
     if not user:

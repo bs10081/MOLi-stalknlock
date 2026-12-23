@@ -8,6 +8,12 @@ services:
     cap_add:
       - SYS_RAWIO  # GPIO 存取
 
+    # Docker masks /sys/firmware by default. RPi.GPIO reads the device tree
+    # there to identify the board; unmask system paths without granting the
+    # container the much broader `privileged: true` permission.
+    security_opt:
+      - systempaths=unconfined
+
     # Device mappings
     devices:
       - /dev/gpiomem:/dev/gpiomem  # GPIO access
@@ -29,6 +35,52 @@ services:
       - com.centurylinklabs.watchtower.scope=moli-door
 
     # Logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  hermes-mcp:
+    # ChatGPT / Hermes MCP server — separate image (deps incompatible with the backend).
+    # Build: docker buildx build --platform linux/arm64 -f Dockerfile.mcp \
+    #          -t bs10081/moli-door-mcp:dev --push .
+    image: ${MCP_DOCKER_IMAGE:-bs10081/moli-door-mcp:dev}
+    container_name: hermes-mcp-server
+    restart: unless-stopped
+
+    # host network: reach the backend at 127.0.0.1:8000 AND see the tailscale0
+    # interface so the server can bind ONLY to the Tailscale IP (never 0.0.0.0).
+    network_mode: host
+
+    env_file:
+      - .env
+    environment:
+      BACKEND_BASE_URL: "http://127.0.0.1:8000"
+
+    depends_on:
+      - moli-door
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import json,urllib.request;
+          from mcp_server.config import MCP_PORT,resolve_bind_host;
+          url=f'http://{resolve_bind_host()}:{MCP_PORT}/health';
+          assert json.load(urllib.request.urlopen(url, timeout=3))['status'] == 'ok'
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    # Excluded from the moli-door Watchtower scope: separate image + update cadence,
+    # and we don't want auto-restarts mid-session.
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
+
     logging:
       driver: "json-file"
       options:
