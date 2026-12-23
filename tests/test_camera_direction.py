@@ -206,7 +206,12 @@ class CameraDirectionTests(unittest.TestCase):
         client, log_id = self._client(), self._recent_swipe(seconds=700)
         url = f"/api/door/unlocks/{log_id}/direction"
         monitor, admin_like = self._headers(MONITOR_ACCOUNT_TYPE), self._headers(SERVICE_ACCOUNT_TYPE)
-        self.assertEqual(client.put(url, data={"direction": IN}, headers=monitor).status_code, 409)
+        for direction in (IN, "auto"):
+            with self.subTest(direction=direction):
+                too_old = client.put(url, data={"direction": direction}, headers=monitor)
+                missing = client.put("/api/door/unlocks/999/direction", data={"direction": direction}, headers=monitor)
+                self.assertEqual((too_old.status_code, too_old.json()), (missing.status_code, missing.json()))
+                self.assertEqual(too_old.status_code, 404)
         self.assertEqual(client.put(url, data={"direction": IN}, headers=admin_like).status_code, 200)
 
     def test_endpoint_clears_confirmation(self):

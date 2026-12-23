@@ -81,12 +81,11 @@ async def api_correct_direction(
     if direction != DIRECTION_AUTO and direction not in DIRECTION_LABELS:
         raise HTTPException(422, "direction 需為 entry、exit 或 auto")
     access_log = db.query(AccessLog).filter(AccessLog.id == log_id, AccessLog.action == "entry").first()
-    if access_log is None:
-        raise HTTPException(404, "刷卡紀錄不存在")
-
     cutoff = utcnow() - timedelta(seconds=MONITOR_LOOKBACK_SECONDS)
-    if account["account_type"] in MONITOR_ACCOUNT_TYPES and access_log.timestamp < cutoff:
-        raise HTTPException(409, "只能改正最近 10 分鐘內的刷卡紀錄")
+    is_monitor = account["account_type"] in MONITOR_ACCOUNT_TYPES
+    # 超出範圍與不存在的回應相同，避免監視系統帳號探測歷史紀錄
+    if access_log is None or (is_monitor and access_log.timestamp < cutoff):
+        raise HTTPException(404, "刷卡紀錄不存在或不在可改正的範圍內")
 
     if direction == DIRECTION_AUTO:
         changed = clear_camera_direction(db, access_log, ACCESS_TRACKING_WINDOW_SECONDS)
